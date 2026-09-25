@@ -113,6 +113,14 @@ installs it; it is *not* guaranteed present on every dev machine — see [Testin
    dotnet run --project src/FinanceApp.Web         # auto-migrates DB, connects to McpServer over HTTP
    dotnet watch --project src/FinanceApp.Web       # hot reload variant
    ```
+   view mcp skill from
+   ```bash
+   # Start MCP Inspector
+   npx @modelcontextprotocol/inspector
+
+   # Open Another terminal get mcp Authorization header
+   dotnet test tests/FinanceApp.McpServer.Tests --filter ManualDevTokenTool --logger "console;verbosity=detailed"
+   ```
 
 3. **Full stack via Docker Compose** (`postgres` + `mcpserver` + `web`; `ollama` is commented out by
    default, assuming a host-installed Ollama reachable via `host.docker.internal`):
