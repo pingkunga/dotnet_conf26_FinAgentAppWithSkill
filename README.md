@@ -14,10 +14,16 @@ Each finance feature deliberately uses a *different* Agent Framework skill sourc
 
 | Feature | Skill type | Where it lives |
 |---|---|---|
-| Transactions & budgeting | Class-based (`AgentClassSkill<T>`) | `src/FinanceApp.Skills/Budgeting/BudgetSkill.cs` |
+| Transactions & budgeting, currency exchange rates | Class-based (`AgentClassSkill<T>`) | `src/FinanceApp.Skills/Budgeting/BudgetSkill.cs`, `src/FinanceApp.Skills/ExchangeRates/ExchangeRateSkill.cs` |
 | Receipt OCR | Code-defined / inline (`AgentInlineSkill`, built per upload) | `src/FinanceApp.Skills/ReceiptOcr/ReceiptOcrSkillFactory.cs` |
 | Savings / investment goals | File-based (`SKILL.md` + `references/` + scripts) | `skills/savings-goals/`, `skills/savings-calculator/` |
 | Monthly summary, goals progress, emergency fund, debt payoff | MCP-based (standing HTTP MCP server, JWT bearer) | `src/FinanceApp.McpServer/` |
+
+`exchange-rates` (`ExchangeRateSkill`, added with multi-currency support) is a *second* class-based skill
+alongside `budgeting`, not a fifth skill type. It looks up live rates from
+[Frankfurter](https://frankfurter.dev/) (no API key) and touches no per-user data. Each user picks a
+**Preferred Currency** (USD / THB / EUR / GBP / JPY) on `/Account/Manage`. Budgeting amounts are shown in
+that currency, and receipt OCR records the currency it detects on the receipt.
 
 ## Tech stack
 
@@ -49,27 +55,35 @@ Multi-provider `ChatClientFactory` is ported from a sister project's pattern
 ```
 src/
   FinanceApp.Core/        Domain entities (incl. ApplicationUser : IdentityUser<Guid>), IdentityDbContext,
-                           repositories (BudgetRepository, MonthlySummaryRepository, SavingsGoalRepository).
+                           repositories (BudgetRepository, MonthlySummaryRepository, SavingsGoalRepository),
+                           IExchangeRateService, CurrencyFormatter (supported currencies + formatting).
                            Referenced by Web and McpServer; references nothing else.
   FinanceApp.AI/           ChatClientFactory (multi-provider -> IChatClient), AgentFactory
                            (IChatClient -> AIAgent), SkillActivity.cs (SkillActivityExtractor,
-                           SkillActionClassifier, SkillApprovalPolicy). No ASP.NET dependency.
-  FinanceApp.Skills/       BudgetSkill (class-based), ReceiptOcrSkillFactory (inline),
+                           SkillActionClassifier, SkillApprovalPolicy), SkillCallLogging (logs every
+                           skill call + result). No ASP.NET dependency.
+  FinanceApp.Skills/       BudgetSkill + ExchangeRateSkill (class-based), ReceiptOcrSkillFactory (inline),
                            SubprocessScriptRunner (backs the file-based skill's Python scripts).
                            No ASP.NET dependency -> plain-async unit-testable.
   FinanceApp.McpServer/    Standing ASP.NET Core HTTP service, JWT-bearer auth. McpSkillRegistry +
                            IMcpSkillResourceHandler per skill; hosts skills/monthly-summary,
                            skills/goals-progress, skills/emergency-fund, skills/debt-payoff-strategies.
+                           McpResourceReadLogging logs every resources/read.
                            Read-only against the shared Postgres DB — never migrates.
   FinanceApp.Web/          Blazor Server host. Owns all EF migrations. ChatSessionService, Chat.razor,
                            AgentActivityLog.razor, ReceiptUpload.razor, Goals.razor, Transactions.razor,
-                           Budgets.razor.
+                           Budgets.razor. FrankfurterExchangeRateService (IExchangeRateService over
+                           HttpClient), McpSkillsExtractionDirectory (per-session temp dir for MCP archive
+                           skills, deleted when the session ends).
 
 tests/
-  FinanceApp.Skills.Tests/    BudgetSkill + repository tests (EF Core InMemory, no LLM, no Docker)
+  FinanceApp.Skills.Tests/    BudgetSkill, ExchangeRateSkill, ReceiptOcrSkillFactory, SubprocessScriptRunner,
+                               CurrencyFormatter + repository tests (EF Core InMemory, no LLM, no Docker)
   FinanceApp.AI.Tests/        File-based skill round-trip tests (scripted IChatClient against real
-                               skills/ content)
-  FinanceApp.McpServer.Tests/ MCP handler + real subprocess-over-HTTP + WebApplicationFactory tests
+                               skills/ content), approval policy, activity extraction, skill-call logging
+  FinanceApp.McpServer.Tests/ MCP handler + real subprocess-over-HTTP + WebApplicationFactory tests,
+                               client-side archive download (AgentMcpSkillsSourceTests)
+  FinanceApp.Web.Tests/       FrankfurterExchangeRateService (fake HTTP handler), McpSkillsExtractionDirectory
 
 skills/                          File-based skill content (bundled into FinanceApp.Web)
   savings-goals/SKILL.md + references/{compound-interest,fifty-thirty-twenty}.md
@@ -88,9 +102,12 @@ docs/
 
 ## Getting started
 
-**Prerequisites**: .NET 10 SDK, Docker (for Postgres and/or the full stack), optionally a local `python3`
-if you want `savings-calculator`'s scripts to actually execute (the Docker image for `FinanceApp.Web`
-installs it; it is *not* guaranteed present on every dev machine — see [Testing](#testing)).
+**Prerequisites**: .NET 10 SDK, Docker (for Postgres and/or the full stack), and optionally a local Python 3
+if you want `savings-calculator`'s scripts to actually execute. `SubprocessScriptRunner` picks the
+interpreter by OS: `py` (the python.org launcher) on Windows, `python3` everywhere else. The
+`FinanceApp.Web` Docker image already installs `python3`. On Windows, install Python from python.org, not the
+Microsoft Store. The Store's `python3` alias is a stub that exits with code 9009. Outbound internet access is
+needed for the `exchange-rates` skill (Frankfurter API).
 
 1. Copy `.env.example` to `.env` and fill in values:
 
@@ -203,6 +220,23 @@ sequenceDiagram
     Skill-->>Agent: script result
 ```
 
+**Class-based — Exchange rates** (no per-user data, so no `FixedCurrentUserAccessor`; resolves a fresh
+`IExchangeRateService` per call so `IHttpClientFactory` handler rotation still applies):
+
+```mermaid
+sequenceDiagram
+    participant Agent as AIAgent
+    participant Skill as ExchangeRateSkill
+    participant Svc as IExchangeRateService<br/>(FrankfurterExchangeRateService)
+    participant API as api.frankfurter.dev
+    Agent->>Skill: run_skill_script (get_exchange_rate / convert_amount)
+    Skill->>Svc: GetRateAsync(from, to)
+    Svc->>API: GET latest rate
+    API-->>Svc: rate (or failure -> null)
+    Svc-->>Skill: decimal? rate
+    Skill-->>Agent: "1 USD = 36.xxxx THB" / "$100.00 = ฿3,6xx.xx" (or a plain error, never a guessed number)
+```
+
 **Inline — Receipt OCR** (skill is registered *mid-session*, before or during a chat, not at agent build
 time):
 
@@ -279,7 +313,9 @@ sequenceDiagram
 | Agent construction | `src/FinanceApp.AI/AgentFactory.cs` | `AgentFactory.CreateAgent` |
 | Approval policy + activity extraction | `src/FinanceApp.AI/SkillActivity.cs` | `SkillActionClassifier`, `SkillApprovalPolicy`, `SkillActivityExtractor` |
 | Activity log UI | `src/FinanceApp.Web/Components/Pages/AgentActivityLog.razor` | renders `List<SkillActivityEntry>` |
-| Class-based skill | `src/FinanceApp.Skills/Budgeting/BudgetSkill.cs` | `add_transaction`, `check_budget_status`, `transfer_budget`, `contribute_to_goal`, ... |
+| Class-based skill | `src/FinanceApp.Skills/Budgeting/BudgetSkill.cs` | `add_transaction`, `top_up_funds`, `list_transactions`, `list_categories`, `set_budget`, `transfer_budget`, `check_budget_status`, `contribute_to_goal` |
+| Class-based skill (2nd) | `src/FinanceApp.Skills/ExchangeRates/ExchangeRateSkill.cs` | `get_exchange_rate`, `convert_amount` |
+| Exchange-rate backend | `src/FinanceApp.Web/Services/ExchangeRates/FrankfurterExchangeRateService.cs` | `GetRateAsync` |
 | Inline skill | `src/FinanceApp.Skills/ReceiptOcr/ReceiptOcrSkillFactory.cs` | `Create`, script `extract_receipt`, resource `receipt_status` |
 | File-based skill runner | `src/FinanceApp.Skills/SubprocessScriptRunner.cs` | `RunAsync` |
 | MCP token issuance / client | `src/FinanceApp.Web/Services/McpAccessTokenIssuer.cs`, `McpServerLauncher.cs` | `TryStartAsync` |
@@ -296,6 +332,13 @@ sequenceDiagram
   `SavingsGoalRepositoryTests` cover the underlying repositories.
 - Infra: EF Core InMemory, `FixedCurrentUserAccessor`. No Docker.
 
+**Class-based (`ExchangeRateSkill`) + multi-currency** — `tests/FinanceApp.Skills.Tests`, `tests/FinanceApp.Web.Tests`
+- `ExchangeRateSkillTests` drives `get_exchange_rate`/`convert_amount` against `FakeExchangeRateService`,
+  including the "couldn't fetch" error path.
+- `CurrencyFormatterTests` covers symbols/formatting for every supported currency.
+- `FrankfurterExchangeRateServiceTests` (`FinanceApp.Web.Tests`) tests the real HTTP service against a fake
+  `HttpMessageHandler`, so it needs no network.
+
 **Inline (`ReceiptOcrSkillFactory`)** — `tests/FinanceApp.Skills.Tests/ReceiptOcrSkillFactoryTests.cs`
 - Scripted `FakeChatClient`/`ThrowingChatClient` doubles cover category matching, vendor-history override,
   missing-amount and chat-client-failure paths, and the `receipt_status` resource.
@@ -307,10 +350,11 @@ sequenceDiagram
 - `FileSkillTests` runs a real round trip against the actual `skills/` directory content
   (`load_skill`/`read_skill_resource`) using a scripted `IChatClient`, but stops short of
   `run_skill_script`.
-- `SubprocessScriptRunnerTests` covers argument-handling/error paths and confirms real script discovery,
-  but every case short-circuits before `Process.Start`.
-- **Gap**: `python3` is not available in this dev environment, so `project-savings.py`/
-  `project-debt-payoff.py` are never actually executed end-to-end here.
+- `SubprocessScriptRunnerTests` covers argument-handling/error paths, real script discovery, and the
+  OS-based interpreter choice (`py` on Windows, `python3` elsewhere). It also runs `project-savings.py` for
+  real when that interpreter is on `PATH`, and skips that case otherwise.
+- **Gap**: `project-debt-payoff.py` has no real-execution test, and no test runs a script through a live LLM
+  calling `run_skill_script`.
 
 **MCP-based (`monthly-summary`, `goals-progress`, `emergency-fund`, `debt-payoff-strategies`)** —
 `tests/FinanceApp.McpServer.Tests`
@@ -320,10 +364,14 @@ sequenceDiagram
   JWT-scoped user isolation — the property handler-level tests alone can't structurally prove.
 - `McpServerProcessTests` spawns the real server as a subprocess and talks to it over real HTTP with a real
   `McpClient`, including three explicit 401 cases (missing / invalid / expired token).
+- `AgentMcpSkillsSourceTests` builds the client the same way `ChatSessionService` does
+  (`.UseMcpSkills(...)`) and runs one agent turn against a fake model over the real JwtBearer pipeline.
+  This proves the framework's own archive-download path handles the base64 wire quirk: both archive skills
+  are downloaded, decoded, and extracted.
+- `McpSkillsExtractionDirectoryTests` (`FinanceApp.Web.Tests`) covers the per-session extraction directory
+  and its cleanup. `McpResourceReadLoggingTests` / `SkillCallLoggingTests` cover the skill-call logs.
 - **Gap**: no live Postgres here, so reading a real `summary-<year>-<month>` resource end-to-end is
-  untested; whether `Microsoft.Agents.AI.Mcp`'s own client-side archive-download path handles the
-  base64 wire quirk the same way as the raw `ModelContextProtocol.Client.McpClient` is also unverified (no
-  live LLM/agent in this environment).
+  untested.
 
 ## Example prompts
 
@@ -332,7 +380,14 @@ Type these into the chat UI — the same request works in Thai or English; both 
 | Feature | Thai | English |
 |---|---|---|
 | Budgeting | เดือนนี้ฉันใช้เงินไปเท่าไหร่แล้วในหมวดอาหาร | How much have I spent on Food this month? |
-| Budgeting | ช่วยโอนงบจากหมวดบันเทิงไปหมวดของใช้ในบ้าน 500 บาท | Transfer 500 THB of budget from Entertainment to Household |
+| Budgeting | ช่วยโอนงบจากหมวด Entertainment ไปหมวด Groceries 500 บาท | Transfer 500 THB of budget from Entertainment to Groceries |
+| Budgeting | วันนี้ได้เงินเดือน 30,000 บาท บันทึกให้หน่อย | I got my 30,000 THB salary today, please record it |
+| Budgeting | ตั้งงบหมวด Dining เดือนนี้ 4,000 บาท | Set my Dining budget to 4,000 THB for this month |
+| Budgeting | ขอดูรายการใช้จ่ายสัปดาห์นี้ | Show my transactions from this week |
+| Budgeting | โอนเงินเข้าเป้าหมาย Car 2,000 บาท | Put 2,000 THB toward my Car goal |
+| Exchange rates | ตอนนี้ 1 USD เท่ากับกี่บาท | What's the USD to THB exchange rate right now? |
+| Exchange rates | 100 ยูโรเป็นเงินบาทเท่าไหร่ | Convert 100 EUR to THB |
+| Exchange rates + Budgeting | ค่าอาหาร 50 USD เป็นเงินบาทเท่าไหร่ และยังอยู่ในงบหมวด Dining ไหม | A 50 USD dinner is how much in THB, and does it still fit my Dining budget? |
 | Receipt OCR | ช่วยอ่านใบเสร็จนี้ให้หน่อย แล้วบันทึกเป็นรายการให้ด้วย | Please read this receipt and record it as a transaction |
 | Savings goals | ถ้าฉันเก็บเดือนละ 5,000 บาท จะถึงเป้าหมาย 100,000 บาทเมื่อไหร่ | If I save 5,000 THB a month, when will I reach my 100,000 THB goal? |
 | Savings goals | แนะนำวิธีจัดสรรเงินเดือนแบบ 50/30/20 ให้หน่อย | Explain the 50/30/20 budgeting rule for allocating my income |
@@ -349,8 +404,9 @@ deliberately rather than silently:
 
 - **Not verified in this environment**: the actual chat loop through a real LLM (no Ollama/Postgres
   available here — only framework mechanics via scripted `IChatClient` tests, plus real subprocess-over-
-  HTTP tests for the MCP server, are confirmed), the `savings-calculator` Python scripts running end-to-end
-  (no working `python3` here), and a real vision-capable provider call for receipt OCR.
+  HTTP tests for the MCP server, are confirmed), and a real vision-capable provider call for receipt OCR.
+  The `savings-calculator` scripts do run for real on this dev machine via `py`, but only from the
+  test suite, not from a live model calling `run_skill_script`.
 - **Deliberately deferred future work**: OAuth 2.1 support so `FinanceApp.McpServer` can also serve
   external clients (ChatGPT/Claude Desktop) directly, and a possible `HarnessAgent`-based monthly-report
   enhancement.

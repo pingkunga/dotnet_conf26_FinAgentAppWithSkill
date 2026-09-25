@@ -550,6 +550,15 @@ app-execution-alias stub) — `savings-calculator` is therefore untested end-to-
 interpreter in this environment. `FileSkillTests`/`SubprocessScriptRunnerTests` (below) stay Docker/
 python3-free by design; only a real run against a live LLM + a machine with `python3` on `PATH` (or the
 container, once it has one, per the note below) exercises the actual subprocess path.
+**Update 2026-09-24 — fixed**: the new skill-call logging (`FinanceApp.AI.SkillCallLogging`) surfaced exactly
+this in a real run (`result="Stderr:\nPython was not found; run without arguments to install from the
+Microsoft Store…\nScript exited with code 9009"`). `SubprocessScriptRunner` no longer hardcodes `python3`:
+it picks the interpreter by OS (`SubprocessScriptRunner.PythonCommand`) — `py` (the python.org Python
+Launcher, never a Store alias) on Windows, `python3` everywhere else, so the Linux Docker image is
+unchanged. Deliberately no config override: there are only two real environments (Windows dev, Linux
+container). A Windows exit 9009 on a `.py` script now appends a hint to install Python from python.org.
+`SubprocessScriptRunnerTests` now has one real end-to-end run of `project-savings.py`, which is skipped
+(returns early) when the default interpreter isn't on `PATH`; it passes on this dev machine via `py`.
 
 **Packaging into Docker (not yet built — no Dockerfile exists in this repo yet)**: `skills/` is added to
 `FinanceApp.Web.csproj` (and both test projects that discover real skill content) as `Content` items with
@@ -776,6 +785,21 @@ plus the base64 round-trip). `McpServerProcessTests` gained real-HTTP cases for 
 now asserts both skill-md skills' resources are present, the index includes both archive-type entries with
 `type: "archive"`, and reading `skill://emergency-fund/archive.zip` over real HTTP decodes to a valid zip
 containing the real `SKILL.md`.
+
+**Update 2026-09-25 — client-side archive path now verified, and extraction cleanup added.**
+`AgentMcpSkillsSourceTests` (`tests/FinanceApp.McpServer.Tests`) builds the client exactly like
+`ChatSessionService` (`.UseMcpSkills(...)`; the underlying `AgentMcpSkillsSource` is internal) and runs one
+agent turn against a fake model over the real JwtBearer pipeline: both archive skills are downloaded,
+decoded and extracted, and all three skill kinds are advertised to the model. That closes the "not verified"
+gap above for the base64 workaround, on `Microsoft.Agents.AI.Mcp` 1.22.0-alpha / `ModelContextProtocol` 2.2.0.
+Separately, a real run showed a side effect: with `AgentMcpSkillsSourceOptions.ArchiveSkillsDirectory` left
+null, the framework extracts to `{CurrentDirectory}/{guid}/` **per source instance** and never deletes it,
+so every chat session left a GUID folder in `src/FinanceApp.Web/` (or `/app` in Docker).
+`McpSkillsExtractionDirectory` (`FinanceApp.Web/Services`) now gives each session its own
+`%TEMP%/financeapp-mcp-skills/<guid>/`. `ChatSessionService.DisposeAsync` deletes it when the circuit ends,
+and `Program.cs` sweeps leftovers at startup. It stays one directory per session, not one shared directory:
+the option's XML docs warn that a source prunes anything it doesn't recognise in its directory on every
+discovery, so concurrent sessions sharing one would delete each other's files.
 
 **Future idea, not decided/scheduled (2026-08-12), and deliberately not bundled into this pass**: this
 skill is the one place in the app where

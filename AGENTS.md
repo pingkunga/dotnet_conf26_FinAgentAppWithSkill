@@ -30,9 +30,10 @@ only way to enter data). **The savings-goals file-based skill (spec §4.3) is im
 cooperating skills** — `skills/savings-goals` (guidance only) and `skills/savings-calculator`
 (script-backed exact math via a ported `SubprocessScriptRunner`), both wired into `ChatSessionService` and
 covered by real end-to-end tests (`FileSkillTests`, `SubprocessScriptRunnerTests`) that discover the actual
-`skills/` content rather than fakes — Docker/python3-free per the project's testing bar; the script path
-itself is untested end-to-end in this environment (no working `python3` here, see spec §4.3's dev-machine
-note). **`Goals.razor` is implemented** — CRUD over `SavingsGoal` plus a "Get guidance" button that hands
+`skills/` content rather than fakes — Docker/python3-free per the project's testing bar. The Python
+interpreter is picked by OS (`py` on Windows, `python3` elsewhere incl. Docker, no config) since 2026-09-24 — on Windows `python3` is the Microsoft Store alias stub (exit 9009), see spec §4.3's
+dev-machine note; `SubprocessScriptRunnerTests` runs `project-savings.py` for real when that interpreter is on
+`PATH`. **`Goals.razor` is implemented** — CRUD over `SavingsGoal` plus a "Get guidance" button that hands
 off to `Chat.razor` via `?goalId=<guid>` (loaded server-side and query-filtered to the current user, not a
 raw prompt string through the URL — see spec §7), pre-filling but not auto-sending the chat input.
 **Receipt OCR (inline skill, spec §4.2) is implemented** — `ReceiptOcrSkillFactory` builds a fresh
@@ -85,9 +86,24 @@ via one reusable `ArchiveSkillResourceHandler`) — the first use of the Agent S
 entry type in this project, which required working around a real wire-format quirk in the pinned
 `ModelContextProtocol.Core 0.4.0-preview.3`: `BlobResourceContents.Blob` doesn't auto-base64 on either side
 of the wire (found via a raw-curl spike, not assumed) — the server pre-encodes, any reader must decode.
-Whether `Microsoft.Agents.AI.Mcp`'s own archive-downloading client-side path handles this the same way is
-**not verified in this environment** (no live LLM/agent here) — only that `ModelContextProtocol.Client.McpClient`
-round-trips it correctly over real HTTP, same ceiling as this project's other python3/vision-model gaps.
+`Microsoft.Agents.AI.Mcp`'s own archive-downloading client path is now verified to handle this
+(`AgentMcpSkillsSourceTests`, 2026-09-25). Archive skills are extracted per chat session to
+`%TEMP%/financeapp-mcp-skills/<guid>/` (`McpSkillsExtractionDirectory`), deleted when the session ends and
+swept at startup. Left at the framework default, every session instead left a `{CurrentDirectory}/{guid}/`
+folder behind in `src/FinanceApp.Web/`.
+**Multi-currency + `ExchangeRateSkill` are implemented (added 2026-09-22).** `exchange-rates`
+(`src/FinanceApp.Skills/ExchangeRates/ExchangeRateSkill.cs`, scripts `get_exchange_rate`/`convert_amount`) is
+a *second* class-based skill registered via `.UseSkill(...)` next to `BudgetSkill`. It is not a 5th skill
+type, and the 4 firm feature-to-type mappings below are unchanged. It reads no per-user data, so it needs
+no `FixedCurrentUserAccessor`. It still takes `IServiceScopeFactory` and resolves a fresh
+`IExchangeRateService` per call, because `FrankfurterExchangeRateService` (`FinanceApp.Web`,
+`api.frankfurter.dev`, no API key) is a transient typed `HttpClient`. Its scripts are unclassified in
+`SkillActionClassifier`, so they are always auto-approved. `ApplicationUser.PreferredCurrency` (set on
+`/Account/Manage`, formatted by `Core/Formatting/CurrencyFormatter` for USD/THB/EUR/GBP/JPY) drives
+`BudgetSkill`'s amounts. Receipt OCR records a validated `Receipt.ExtractedCurrency`, falling back to the
+preferred currency. Covered by `ExchangeRateSkillTests`, `CurrencyFormatterTests`, and
+`FrankfurterExchangeRateServiceTests` (fake `HttpMessageHandler`, no network) in the new
+`tests/FinanceApp.Web.Tests`.
 **All 4 original skills, plus these 3 additions, are implemented and tested — a `HarnessAgent`-based
 monthly-report enhancement and Step 2 (OAuth 2.1 for external clients) are both deliberately deferred as
 future work, see spec §4.4.**
@@ -160,7 +176,7 @@ dotnet ef migrations add <Name> --project src/FinanceApp.Core --startup-project 
   references back up into it.
 - `FinanceApp.AI` — the multi-provider `ChatClientFactory` (→ `IChatClient`) and `AgentFactory`
   (→ `AIAgent`). Deliberately isolated from ASP.NET Core so `Skills` can depend on it too.
-- `FinanceApp.Skills` — `BudgetSkill` (class-based) and `ReceiptOcrSkillFactory` (inline). No ASP.NET
+- `FinanceApp.Skills` — `BudgetSkill` + `ExchangeRateSkill` (class-based) and `ReceiptOcrSkillFactory` (inline). No ASP.NET
   dependency, so `BudgetSkill`'s `[AgentSkillScript]` methods are unit-testable as plain async calls.
 - `FinanceApp.McpServer` — standing ASP.NET Core service (HTTP transport, spec §5, Step 1 of a 2-step
   HTTP-migration), JWT-bearer-authenticated, hosting the monthly-summary skill.
