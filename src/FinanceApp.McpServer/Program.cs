@@ -34,14 +34,11 @@ else
     builder.Services.AddDbContext<FinanceDbContext>(options => options.UseNpgsql(connectionString));
 }
 // Each IMcpSkillResourceHandler contributes one skill to the shared skill://index.json via
-// McpSkillRegistry (docs/spec.md §4.4) — adding a skill is registering one more line here, not editing
 // Program.cs's AddMcpServer() wiring below or any other handler's code.
 builder.Services.AddScoped<IMcpSkillResourceHandler, MonthlySummaryResourceHandlers>();
 builder.Services.AddScoped<IMcpSkillResourceHandler, GoalsProgressResourceHandlers>();
 
-// Archive-type skills (ArchiveSkillResourceHandler, docs/spec.md §4.4) — guidance-only, no scripts (see
-// that class's remarks for why). Each needs different constructor args, so registered via factory rather
-// than resolved by concrete type.
+// Archive-type skills (ArchiveSkillResourceHandler) — guidance-only, no scripts because MAF Not executes them directly.
 var skillsRoot = Path.Combine(AppContext.BaseDirectory, "skills");
 builder.Services.AddScoped<IMcpSkillResourceHandler>(sp => new ArchiveSkillResourceHandler(
     "emergency-fund",

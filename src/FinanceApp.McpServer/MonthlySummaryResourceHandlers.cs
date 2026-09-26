@@ -122,12 +122,12 @@ public sealed class MonthlySummaryResourceHandlers(
     }
 
     /// <summary>
-    /// <paramref name="resourceName"/> is expected as <c>summary-&lt;year&gt;-&lt;month&gt;</c> (e.g.
-    /// <c>summary-2026-08</c>) — MCP resource reads don't carry free-form structured arguments the way
-    /// tool calls do, so the month/year travel encoded in the resource name itself. SKILL.md tells the
-    /// agent this exact convention (same "spell out the convention" approach already used for
-    /// <c>skills/savings-calculator</c>'s script-path gotcha, docs/spec.md §4.3).
+    /// Builds the JSON representation of the monthly summary for the specified resource name.
     /// </summary>
+    /// <param name="resourceName"></param>
+    /// <param name="cancellationToken"></param>
+    /// <returns></returns>
+    /// <exception cref="McpException"></exception>
     private async Task<string> BuildSummaryJsonAsync(string resourceName, CancellationToken cancellationToken)
     {
         if (!TryParsePeriod(resourceName, out var period))
