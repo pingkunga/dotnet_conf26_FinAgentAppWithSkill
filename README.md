@@ -130,7 +130,7 @@ needed for the `exchange-rates` skill (Frankfurter API).
    dotnet run --project src/FinanceApp.Web         # auto-migrates DB, connects to McpServer over HTTP
    dotnet watch --project src/FinanceApp.Web       # hot reload variant
    ```
-   view mcp skill from
+   view mcp skill from server
    ```bash
    # Start MCP Inspector
    npx @modelcontextprotocol/inspector
@@ -303,6 +303,89 @@ sequenceDiagram
         Note over CSS: .UseMcpSkills(...) is skipped entirely — graceful degradation,<br/>chat continues with the other 3 skill sources
     end
 ```
+
+### Adding an MCP `skill-md` skill or resource
+
+A `skill-md` skill on `FinanceApp.McpServer` is one `IMcpSkillResourceHandler` class serving two kinds of
+content: its `SKILL.md` (static guidance) and any number of **resources** (static text, or JSON computed
+live from Postgres on every read). `McpSkillRegistry` routes each `resources/read` to the first handler
+whose `CanHandle(uri)` returns true.
+
+**How a resource name becomes a URI.** The skill root is the index entry's `url` minus `SKILL.md`, and the
+framework appends the `resourceName` the model asked for:
+
+```
+read_skill_resource("monthly-summary", "summary-2026-09")  ->  skill://monthly-summary/summary-2026-09
+read_skill_resource("goals-progress", "current")           ->  skill://goals-progress/current
+```
+
+The model learns resource names **only from `SKILL.md`**. The framework reads `skill://index.json`, then
+the skill's `SKILL.md`, then whatever resource the model asks for. It never asks the server to list a skill's
+resources. A resource that `SKILL.md` doesn't mention will never be called.
+
+**Every resource this server serves** (MCP endpoint `http://localhost:5299/`, `app.MapMcp()` at the root,
+bearer JWT required):
+
+| URI | Served by | Returns |
+|---|---|---|
+| `skill://index.json` | `McpSkillRegistry` | every handler's `IndexEntry`, merged |
+| `skill://monthly-summary/SKILL.md` | `MonthlySummaryResourceHandlers` | static guidance |
+| `skill://monthly-summary/summary-<year>-<month>` (e.g. `summary-2026-09`) | same, `BuildSummaryJsonAsync` | live JSON for that month |
+| `skill://goals-progress/SKILL.md` | `GoalsProgressResourceHandlers` | static guidance |
+| `skill://goals-progress/current` | same, `BuildGoalsJsonAsync` | live JSON for every goal |
+| `skill://emergency-fund/archive.zip` | `ArchiveSkillResourceHandler` | base64 zip of `SKILL.md` + `references/` |
+| `skill://debt-payoff-strategies/archive.zip` | same | base64 zip of `SKILL.md` + `references/` |
+
+**Calling a resource by hand.** The easiest way is MCP Inspector (see [Getting started](#getting-started)).
+Connect with transport *Streamable HTTP* to `http://localhost:5299/`, add the header
+`Authorization: Bearer <token>` from `ManualDevTokenTool`, then open *Resources* and read a URI. Or use
+plain `curl`. The server is stateless, so one POST per read works without an `initialize` handshake:
+
+```bash
+curl -s http://localhost:5299/ \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"skill://monthly-summary/summary-2026-09"}}'
+```
+
+The reply is a single SSE `event: message` whose `data:` is the JSON-RPC result. Tested against a running
+server:
+- `index.json`, `SKILL.md`, and `archive.zip` reads return content.
+- A malformed name (`summary-aug`) returns the handler's "Expected 'summary-<year>-<month>'" message.
+- No token returns `401`.
+- Live resources need Postgres. Without it they fail with a generic `"An error occurred."`
+- `ManualDevTokenTool` mints a token for a *random* userId, so live resources return empty data unless
+  that user has rows.
+
+**Fixed vs. parameterized resource** — the two existing live resources are the two patterns to copy:
+
+| | `goals-progress` → `current` | `monthly-summary` → `summary-<year>-<month>` |
+|---|---|---|
+| Resource name | one fixed name | carries its argument (the month) in the name |
+| `CanHandle` | exact match: `uri is SkillMdUri or CurrentUri` | prefix match: `uri.StartsWith("skill://monthly-summary/")` |
+| Dispatch order | any | check `SkillMdUri` **before** the prefix branch, or `SKILL.md` falls into the summary parser |
+| Parsing | none | `TryParsePeriod`. On failure it throws `McpException` naming the expected format, and that text reaches the model so it can retry |
+| Which user | `ICurrentUserAccessor.UserId` (from the JWT) | same. Never from the resource name |
+| Computation | `SavingsGoalRepository.GetGoalsProgressAsync` (Core) | `MonthlySummaryRepository.GetMonthlySummaryAsync` (Core), which reuses `BudgetRepository.GetBudgetStatusAsync` so Near/Over matches the budgeting skill |
+| Output | JSON whose fields `SKILL.md` documents | JSON whose fields `SKILL.md` documents |
+
+**Checklist.**
+- *New resource on an existing skill*: add its URI to `CanHandle`, add a case to `ReadResourceAsync`, and
+  describe the `resourceName` in that skill's `SKILL.md`. No change to `Program.cs`, `McpSkillRegistry`, or
+  `FinanceApp.Web`.
+- *New `skill-md` skill*:
+  1. Write `src/FinanceApp.McpServer/skills/<name>/SKILL.md`, naming its resources.
+  2. Add a handler class implementing `IMcpSkillResourceHandler`. Copy `GoalsProgressResourceHandlers`:
+     `IndexEntry` with `type = "skill-md"`, `ListableResources` = `SKILL.md` only, `CanHandle`, and
+     `ReadResourceAsync`.
+  3. Register it in `Program.cs` with `AddScoped<IMcpSkillResourceHandler, YourHandler>()`.
+  4. Add a handler test like `GoalsProgressResourceHandlersTests` (EF Core InMemory).
+- *Limits*:
+  - Resources are read-only and take no structured arguments. Encode inputs in the name, like
+    `summary-2026-09`. Anything that needs real parameters or writes belongs in a class-based skill (`[AgentSkillScript]`).
+  - `archive` skills are different: their resources are static files inside the zip, extracted on the Web
+    side, with no per-resource handler code.
 
 ### Key files to jump to
 
