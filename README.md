@@ -481,7 +481,7 @@ Type these into the chat UI — the same request works in Thai or English; both 
 
 ## Status
 
-Implementation status is tracked in detail in [`CLAUDE.md`](CLAUDE.md) and
+Implementation status is tracked in detail in [`AGENTS.md`](AGENTS.md.md) and
 [`docs/spec.md`](docs/spec.md) — both are kept current as work lands. Headline gaps, carried forward
 deliberately rather than silently:
 
