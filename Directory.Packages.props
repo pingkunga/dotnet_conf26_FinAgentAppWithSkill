@@ -16,14 +16,14 @@
     <PackageVersion Include="MudBlazor" Version="9.10.0" />
     <!-- Chat.razor markdown rendering (docs/spec.md §7) — github.com/xoofx/markdig -->
     <PackageVersion Include="Markdig" Version="1.4.0" />
-    <PackageVersion Include="Microsoft.Agents.AI" Version="1.22.0" />
+    <PackageVersion Include="Microsoft.Agents.AI" Version="1.26.0" />
     <!--
       AgentFactory's construction path (docs/spec.md's approval-toggle plan, superseding the earlier
       AsAIAgent + manual ToolApprovalAgent wrap). Note: HarnessAgentOptions ships marked
       [Experimental("MAAI001")] in this version despite Harness itself being announced GA — AgentFactory.cs
       suppresses that diagnostic narrowly around its construction, not project-wide.
     -->
-    <PackageVersion Include="Microsoft.Agents.AI.Harness" Version="1.22.0" />
+    <PackageVersion Include="Microsoft.Agents.AI.Harness" Version="1.26.0" />
     <PackageVersion Include="Microsoft.Extensions.AI" Version="10.10.0" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.12" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
@@ -45,7 +45,7 @@
       ModelContextProtocol 2.2.0 + Microsoft.Agents.AI 1.22.0 + Microsoft.Extensions.AI 10.10.0 — so these
       must be bumped together, and the client side now matches the server's MCP generation.
     -->
-    <PackageVersion Include="Microsoft.Agents.AI.Mcp" Version="1.22.0-alpha.260918.1" />
+    <PackageVersion Include="Microsoft.Agents.AI.Mcp" Version="1.26.0-alpha.261023.1" />
     <PackageVersion Include="ModelContextProtocol" Version="2.2.0" />
     <!--
       HTTP MCP transport, Step 1 (docs/spec.md §5). FinanceApp.McpServer hosts over HTTP, which needs
