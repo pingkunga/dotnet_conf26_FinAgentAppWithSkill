@@ -18,6 +18,11 @@
     <PackageReference Include="Microsoft.Agents.AI.Mcp" />
     <PackageReference Include="ModelContextProtocol" />
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" />
+    <!-- AG-UI -->
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+    <PackageReference Include="Microsoft.Agents.AI.Hosting.AGUI.AspNetCore" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.AI" />
+    <PackageReference Include="AGUI.Client" />
   </ItemGroup>
 
   <!--

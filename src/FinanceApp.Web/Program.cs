@@ -5,6 +5,7 @@ using FinanceApp.Core.Entities;
 using FinanceApp.Web.Components;
 using FinanceApp.Web.Components.Account;
 using FinanceApp.Web.Services;
+using FinanceApp.Web.Services.AgUi;
 using FinanceApp.Web.Services.ExchangeRates;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -44,7 +45,10 @@ builder.Services.AddAuthentication(options =>
     })
     .AddIdentityCookies();
 
-builder.Services.AddIdentityCore<ApplicationUser>(options =>
+    // AG-UI authentication setup
+    builder.Services.AddAgUiAuth();
+
+    builder.Services.AddIdentityCore<ApplicationUser>(options =>
     {
         // No real email sender is configured (IdentityNoOpEmailSender below) — requiring confirmation
         // would lock every newly registered user out. Deliberate deviation from the `-au Individual`
@@ -117,9 +121,8 @@ var app = builder.Build();
 // and deleted when the session ends; this sweeps up whatever a previous run left behind (crash/kill).
 McpSkillsExtractionDirectory.CleanupStale(app.Logger);
 
-// docs/spec.md §6.4 — Web owns all migrations; McpServer is read-only against the same DB.
-// Gated by AUTO_MIGRATE so it can be disabled later without a code change (e.g. multi-instance deploy).
-if (app.Environment.IsDevelopment() || Environment.GetEnvironmentVariable("AUTO_MIGRATE") != "false")
+// Database migration — automatically applies pending migrations if in development or AUTO_MIGRATE is not set to "false".
+if (app.Environment.IsDevelopment() || app.Configuration["AUTO_MIGRATE"] != "false")
 {
     using var migrationScope = app.Services.CreateScope();
     await migrationScope.ServiceProvider.GetRequiredService<FinanceDbContext>().Database.MigrateAsync();
@@ -147,4 +150,12 @@ app.MapRazorComponents<App>()
 // Login/Register/Manage/Logout endpoints for the Components/Account/** pages (docs/spec.md §2a point 6).
 app.MapAdditionalIdentityEndpoints();
 
+// AG-UI endpoints live under /agui and accept ONLY the short-lived bearer token (AgUiAccessTokenIssuer), never
+// the Identity cookie. Step S1 only proves the auth wiring; agents are mapped here in later steps.
+app.MapGet("/agui/health", () => Results.Ok(new { status = "ok" }))
+    .RequireAuthorization(AgUiAccessTokenIssuer.Policy);
+
 app.Run();
+
+// Lets tests host this app in-process (WebApplicationFactory<Program>).
+public partial class Program;

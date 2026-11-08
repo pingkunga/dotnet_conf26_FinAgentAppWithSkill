@@ -69,6 +69,12 @@
       an explicit lower pin here caused an NU1605 package-downgrade error in FinanceApp.McpServer.Tests.
     -->
     <PackageVersion Include="System.IdentityModel.Tokens.Jwt" Version="8.23.0" />
+    <!--
+      AG-UI 
+    -->
+    <PackageVersion Include="Microsoft.AspNetCore.Components.AI" Version="0.1.0-preview.1.26466.103" />
+    <PackageVersion Include="AGUI.Client" Version="1.0.1" />
+    <PackageVersion Include="Microsoft.Agents.AI.Hosting.AGUI.AspNetCore" Version="1.26.0-preview.261023.1" />
   </ItemGroup>
 
 </Project>
