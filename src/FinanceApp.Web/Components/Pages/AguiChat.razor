@@ -10,12 +10,13 @@
 @inject AgUiHttpClientFactory ClientFactory
 @inject NavigationManager Nav
 
-<PageTitle>AG-UI chat (read-only skills)</PageTitle>
+<PageTitle>AG-UI chat</PageTitle>
 
-<MudText Typo="Typo.h5" Class="mb-1">AG-UI chat: read-only skills</MudText>
+<MudText Typo="Typo.h5" Class="mb-1">AG-UI chat</MudText>
 <MudText Typo="Typo.caption" Class="mb-3">
-    Currency conversion (exchange-rates) and general savings guidance (savings-goals). This chat cannot see or change your own data yet.
-    Each skill step shows up as a card. The original <MudLink Href="/chat">Chat</MudLink> page is unchanged.
+    Budgets and transactions (budgeting), currency conversion, and savings guidance and projections. Changes wait for your approval
+    unless you turned auto-approve on in your profile. Each skill step shows up as a card. Receipts and monthly summaries are not in this chat yet.
+    The original <MudLink Href="/chat">Chat</MudLink> page is unchanged.
 </MudText>
 
 <div style="height:75vh">
@@ -24,6 +25,23 @@
             <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
         </Header>
         <MessageListContent>
+            <BlockRenderer TBlock="FunctionApprovalBlock" Context="approval">
+                @if (SkipRepeat(approval))
+                {
+                    <MudText Typo="Typo.caption" Class="my-1">Skipped a repeat of a request you just rejected (<code>@approval.ToolName</code>).</MudText>
+                }
+                else
+                {
+                    <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+                        <MudText Typo="Typo.body2">Allow <code>@approval.ToolName</code> to run?</MudText>
+                        <MudText Typo="Typo.caption">@Describe(approval.ToolName, approval.Arguments)</MudText>
+                        <div class="mt-1">
+                            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Success" OnClick="approval.Approve">Approve</MudButton>
+                            <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error" OnClick="() => RejectCall(approval)">Reject</MudButton>
+                        </div>
+                    </MudPaper>
+                }
+            </BlockRenderer>
             <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b">
                 <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
                     <MudChip T="string" Size="Size.Small" Color="@(b.HasResult ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.Build">
@@ -46,6 +64,9 @@
     private static readonly Markdig.MarkdownPipeline Pipeline =
         new Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build();
 
+    private readonly RejectedCallGuard _guard = new();
+    private readonly HashSet<string> _autoRejected = [];
+    private NewMessagesOnlyChatClient _trim = default!;
     private UIAgent _agent = default!;
     private HttpClient? _http;
     private string _thread = "";
@@ -66,9 +87,37 @@
         // A fresh token for THIS circuit's signed-in user is attached to every request (AgUiHttpClientFactory).
         var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
         _http = ClientFactory.CreateClient(baseAddress);
-        IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()));
+        // The server keeps this conversation (per-user session store), so the client sends only the new messages.
+        _trim = new NewMessagesOnlyChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString())));
+        IChatClient client = _trim;
+        _guard.Clear();
+        _autoRejected.Clear();
 
         _agent = new UIAgent(client, new ChatOptions { ConversationId = thread });
+    }
+
+    private void RejectCall(FunctionApprovalBlock approval)
+    {
+        _guard.Remember(_trim.UserTurn, approval.ToolName, approval.Arguments);
+        approval.Reject();
+    }
+
+    // A small model often repeats the call right after a Reject. Reject a repeat for the user instead of showing the
+    // same card again; a new user message starts a new turn, so asking again later works normally.
+    private bool SkipRepeat(FunctionApprovalBlock approval)
+    {
+        if (!_guard.IsRepeat(_trim.UserTurn, approval.ToolName, approval.Arguments))
+        {
+            return false;
+        }
+
+        if (_autoRejected.Add(approval.Id))
+        {
+            _ = InvokeAsync(() => approval.Reject());
+        }
+
+        return true;
     }
 
     // Skill name and script/resource name come from the model's tool call; they are shown as text only (never trusted).
