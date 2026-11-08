@@ -6,6 +6,7 @@
 # Project-specific: local secrets/config overrides (see docs/spec.md §3.2, §6)
 appsettings.*.local.json
 .env.local
+.env.prod
 
 # dotenv files
 .env
@@ -488,3 +489,10 @@ $RECYCLE.BIN/
 .env
 
 appsettings.json
+Note.txt
+src/FinanceApp.Web/appsettings.json
+src/FinanceApp.McpServer/appsettings.json
+TestOCR
+*.zip
+blog_*
+slide_*
