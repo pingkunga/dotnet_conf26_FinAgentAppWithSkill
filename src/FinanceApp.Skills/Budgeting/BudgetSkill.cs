@@ -27,9 +27,18 @@ namespace FinanceApp.Skills.Budgeting;
 /// mechanism that makes "a skill has no other source of 'which user' than what it was given at
 /// construction" true. The same pattern applies to <c>FinanceApp.McpServer</c> (§5).
 /// </remarks>
-public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
+public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Func<Guid> resolveUserId)
     : AgentClassSkill<BudgetSkill>(argumentMarshaler: null)
 {
+    /// <summary>Per-session skill: one fixed user captured at construction (the in-process chat).</summary>
+    public BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId) : this(scopeFactory, () => userId) { }
+
+    /// <summary>
+    /// The user this call runs as. For a shared, per-request skill (AG-UI) the resolver reads the request's validated
+    /// identity on EVERY call and must throw when there is none (fail closed); it is never an LLM-supplied argument.
+    /// </summary>
+    private Guid UserId => resolveUserId();
+
     public override AgentSkillFrontmatter Frontmatter { get; } = new(
         name: "budgeting",
         description: "Record transactions, top up funds, set per-category monthly budgets, check budget " +
@@ -85,17 +94,17 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     private FinanceDbContext CreateDbContext(IServiceProvider scopedProvider)
     {
         var options = scopedProvider.GetRequiredService<DbContextOptions<FinanceDbContext>>();
-        return new FinanceDbContext(options, new FixedCurrentUserAccessor(userId));
+        return new FinanceDbContext(options, new FixedCurrentUserAccessor(UserId));
     }
 
     private async Task<string> GetPreferredCurrencyAsync(FinanceDbContext db)
     {
-        var user = await db.Users.FindAsync(userId);
+        var user = await db.Users.FindAsync(UserId);
         return user?.PreferredCurrency ?? "USD";
     }
 
     [AgentSkillScript("add_transaction")]
-    public async Task<string> AddTransactionAsync(decimal amount, string categoryName, string? description, string? occurredOn)
+    public async Task<string> AddTransactionAsync(decimal amount, string categoryName, string? description = null, string? occurredOn = null)
     {
         using var scope = scopeFactory.CreateScope();
         await using var db = CreateDbContext(scope.ServiceProvider);
@@ -112,7 +121,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         var transaction = new Transaction
         {
             Id = Guid.NewGuid(),
-            UserId = userId,
+            UserId = UserId,
             CategoryId = category.Id,
             Amount = amount,
             Currency = currency,
@@ -134,7 +143,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     /// the exact misrouting risk this Income-lock exists to close.
     /// </summary>
     [AgentSkillScript("top_up_funds")]
-    public async Task<string> TopUpFundsAsync(decimal amount, string? description, string? occurredOn)
+    public async Task<string> TopUpFundsAsync(decimal amount, string? description = null, string? occurredOn = null)
     {
         if (amount <= 0)
         {
@@ -157,7 +166,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         db.Transactions.Add(new Transaction
         {
             Id = Guid.NewGuid(),
-            UserId = userId,
+            UserId = UserId,
             CategoryId = incomeCategory.Id,
             Amount = amount,
             Currency = currency,
@@ -172,12 +181,12 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     }
 
     [AgentSkillScript("list_transactions")]
-    public async Task<string> ListTransactionsAsync(string? fromDate, string? toDate, string? categoryName)
+    public async Task<string> ListTransactionsAsync(string? fromDate = null, string? toDate = null, string? categoryName = null)
     {
         using var scope = scopeFactory.CreateScope();
         await using var db = CreateDbContext(scope.ServiceProvider);
 
-        var query = db.Transactions.Include(t => t.Category).Where(t => t.UserId == userId);
+        var query = db.Transactions.Include(t => t.Category).Where(t => t.UserId == UserId);
 
         if (fromDate is not null && DateOnly.TryParse(fromDate, CultureInfo.InvariantCulture, out var from))
         {
@@ -236,7 +245,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     }
 
     [AgentSkillScript("set_budget")]
-    public async Task<string> SetBudgetAsync(string categoryName, decimal limitAmount, string? periodMonth)
+    public async Task<string> SetBudgetAsync(string categoryName, decimal limitAmount, string? periodMonth = null)
     {
         using var scope = scopeFactory.CreateScope();
         await using var db = CreateDbContext(scope.ServiceProvider);
@@ -250,14 +259,14 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         var period = NormalizeToMonthStart(ParseDateOrToday(periodMonth));
 
         var budget = await db.Budgets.FirstOrDefaultAsync(b =>
-            b.UserId == userId && b.CategoryId == category.Id && b.PeriodMonth == period);
+            b.UserId == UserId && b.CategoryId == category.Id && b.PeriodMonth == period);
 
         if (budget is null)
         {
             budget = new Budget
             {
                 Id = Guid.NewGuid(),
-                UserId = userId,
+                UserId = UserId,
                 CategoryId = category.Id,
                 PeriodMonth = period,
                 LimitAmount = limitAmount,
@@ -277,7 +286,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         // Informational only — SetBudgetAsync still writes even when this pushes the month's total
         // allocation over income (see BudgetRepository.GetAllocationSummaryAsync's own doc comment for why
         // this is deliberately never a blocking check).
-        var allocation = await BudgetRepository.GetAllocationSummaryAsync(db, userId, period, currency, exchangeRateService);
+        var allocation = await BudgetRepository.GetAllocationSummaryAsync(db, UserId, period, currency, exchangeRateService);
         var overNote = allocation.IsOverAllocated
             ? $" Note: total allocated for {period:yyyy-MM} now exceeds income by {CurrencyFormatter.Format(-allocation.AvailableToAllocate, currency)}."
             : "";
@@ -295,7 +304,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     /// first — see <see cref="Instructions"/> for the companion behavior that asks it to anyway).
     /// </summary>
     [AgentSkillScript("transfer_budget")]
-    public async Task<string> TransferBudgetAsync(string fromCategoryName, string toCategoryName, decimal amount, string? periodMonth)
+    public async Task<string> TransferBudgetAsync(string fromCategoryName, string toCategoryName, decimal amount, string? periodMonth = null)
     {
         using var scope = scopeFactory.CreateScope();
         await using var db = CreateDbContext(scope.ServiceProvider);
@@ -316,7 +325,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         var currency = await GetPreferredCurrencyAsync(db);
 
         var fromBudget = await db.Budgets.FirstOrDefaultAsync(b =>
-            b.UserId == userId && b.CategoryId == fromCategory.Id && b.PeriodMonth == period);
+            b.UserId == UserId && b.CategoryId == fromCategory.Id && b.PeriodMonth == period);
 
         if (fromBudget is null || fromBudget.LimitAmount < amount)
         {
@@ -324,7 +333,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
 
             var alternatives = await db.Budgets
                 .Include(b => b.Category)
-                .Where(b => b.UserId == userId && b.PeriodMonth == period
+                .Where(b => b.UserId == UserId && b.PeriodMonth == period
                     && b.CategoryId != fromCategory.Id && b.LimitAmount >= amount)
                 .OrderByDescending(b => b.LimitAmount)
                 .Take(2)
@@ -340,7 +349,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         }
 
         var toBudget = await db.Budgets.FirstOrDefaultAsync(b =>
-            b.UserId == userId && b.CategoryId == toCategory.Id && b.PeriodMonth == period);
+            b.UserId == UserId && b.CategoryId == toCategory.Id && b.PeriodMonth == period);
 
         fromBudget.LimitAmount -= amount;
         if (toBudget is null)
@@ -348,7 +357,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
             toBudget = new Budget
             {
                 Id = Guid.NewGuid(),
-                UserId = userId,
+                UserId = UserId,
                 CategoryId = toCategory.Id,
                 PeriodMonth = period,
                 LimitAmount = amount,
@@ -367,13 +376,13 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     }
 
     [AgentSkillScript("check_budget_status")]
-    public async Task<string> CheckBudgetStatusAsync(string? periodMonth)
+    public async Task<string> CheckBudgetStatusAsync(string? periodMonth = null)
     {
         using var scope = scopeFactory.CreateScope();
         await using var db = CreateDbContext(scope.ServiceProvider);
 
         var period = NormalizeToMonthStart(ParseDateOrToday(periodMonth));
-        var statuses = await BudgetRepository.GetBudgetStatusAsync(db, userId, period);
+        var statuses = await BudgetRepository.GetBudgetStatusAsync(db, UserId, period);
 
         if (statuses.Count == 0)
         {
@@ -400,7 +409,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
     /// isolation <see cref="FindCategoryAsync"/> already gets for free.
     /// </summary>
     [AgentSkillScript("contribute_to_goal")]
-    public async Task<string> ContributeToGoalAsync(string goalName, decimal amount, string? occurredOn)
+    public async Task<string> ContributeToGoalAsync(string goalName, decimal amount, string? occurredOn = null)
     {
         if (amount <= 0)
         {
@@ -422,7 +431,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Guid userId)
         db.Transactions.Add(new Transaction
         {
             Id = Guid.NewGuid(),
-            UserId = userId,
+            UserId = UserId,
             CategoryId = SeedData.SavingsCategoryId,
             Amount = amount,
             Currency = currency,
