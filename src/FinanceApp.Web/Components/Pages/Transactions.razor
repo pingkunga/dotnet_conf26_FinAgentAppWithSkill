@@ -12,7 +12,11 @@
 
 <PageTitle>Transactions</PageTitle>
 
-<MudText Typo="Typo.h5" Class="mb-4">Transactions</MudText>
+<div class="d-flex align-items-center mb-4">
+    <MudText Typo="Typo.h5" Class="mr-auto">Transactions</MudText>
+    @* The list is read once when the page opens. Rows added elsewhere (e.g. by the chat agent) show up after a refresh. *@
+    <MudButton Variant="Variant.Outlined" Size="Size.Small" StartIcon="@Icons.Material.Filled.Refresh" OnClick="LoadTransactionsAsync">Refresh</MudButton>
+</div>
 
 <MudPaper Class="pa-4 mb-4">
     <EditForm Model="this" OnValidSubmit="SaveTransactionAsync">
