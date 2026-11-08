@@ -52,11 +52,12 @@ namespace FinanceApp.AI;
 /// </remarks>
 public sealed class AgentFactory(IChatClient chatClient, ILoggerFactory? loggerFactory = null) : IAgentFactory
 {
-    public AIAgent CreateAgent(AgentSkillsProvider skillsProvider, string? instructions = null, ToolApprovalAgentOptions? toolApprovalOptions = null)
+    public AIAgent CreateAgent(AgentSkillsProvider skillsProvider, string? instructions = null, ToolApprovalAgentOptions? toolApprovalOptions = null, string? name = null)
     {
         #pragma warning disable MAAI001 // HarnessAgentOptions is evaluation-purposes-only in this package version. DisableCompaction Error
         var options = new HarnessAgentOptions
         {
+            Name = name,
             ChatOptions = instructions is null ? null : new ChatOptions { Instructions = instructions },
             AIContextProviders = [skillsProvider],
             DisableAgentSkillsProvider = true,

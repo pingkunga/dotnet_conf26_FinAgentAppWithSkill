@@ -22,5 +22,9 @@ public interface IAgentFactory
     /// approval-toggle plan) — typically <see cref="SkillApprovalPolicy.BuildAutoApprovalRule"/> wired into
     /// <see cref="ToolApprovalAgentOptions.AutoApprovalRules"/>. Null uses Harness's own default settings.
     /// </param>
-    AIAgent CreateAgent(AgentSkillsProvider skillsProvider, string? instructions = null, ToolApprovalAgentOptions? toolApprovalOptions = null);
+    /// <param name="name">
+    /// Stable agent name. Optional for in-process chat; required for an agent hosted through AG-UI
+    /// (<c>MapAGUIServer</c> rejects an unnamed agent).
+    /// </param>
+    AIAgent CreateAgent(AgentSkillsProvider skillsProvider, string? instructions = null, ToolApprovalAgentOptions? toolApprovalOptions = null, string? name = null);
 }

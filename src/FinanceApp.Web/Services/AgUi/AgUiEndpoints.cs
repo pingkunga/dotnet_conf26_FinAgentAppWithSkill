@@ -31,6 +31,9 @@ public static class AgUiEndpoints
         group.MapAGUIServer("/draft", (HttpContext ctx) => ctx.RequestServices.GetRequiredService<Draft.DraftAgentProvider>().Agent)
             .WithMetadata(new AGUIStreamOptions().MapResultAsStateSnapshot(Draft.DraftTools.UpdateDraftName));
 
+        // S4: shared read-only chat (exchange-rates + savings-goals guidance). No per-user data, no session store.
+        group.MapAGUIServer("/chat", (HttpContext ctx) => ctx.RequestServices.GetRequiredService<Chat.ChatAgentProvider>().Agent);
+
         if (DiagnosticsEnabled(app.Configuration, app.Environment))
         {
             // Echoes the identity the server resolved for THIS request. Never accepts an id from the caller.

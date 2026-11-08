@@ -1,0 +1,88 @@
+@page "/agui-chat"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IDisposable
+@using AGUI.Client
+@using FinanceApp.Web.Services.AgUi
+@using Markdig
+@using Microsoft.AspNetCore.Components.AI
+@using Microsoft.Extensions.AI
+@inject AgUiHttpClientFactory ClientFactory
+@inject NavigationManager Nav
+
+<PageTitle>AG-UI chat (read-only skills)</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-1">AG-UI chat: read-only skills</MudText>
+<MudText Typo="Typo.caption" Class="mb-3">
+    Currency conversion (exchange-rates) and general savings guidance (savings-goals). This chat cannot see or change your own data yet.
+    Each skill step shows up as a card. The original <MudLink Href="/chat">Chat</MudLink> page is unchanged.
+</MudText>
+
+<div style="height:75vh">
+    <ChatPage @key="_thread" Agent="_agent" Placeholder="e.g. convert 100 USD to THB / how should I plan to save for a car?">
+        <Header>
+            <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
+        </Header>
+        <MessageListContent>
+            <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b">
+                <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+                    <MudChip T="string" Size="Size.Small" Color="@(b.HasResult ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.Build">
+                        @b.ToolName · @(b.HasResult ? "done" : "running")
+                    </MudChip>
+                    <MudText Typo="Typo.caption">@Describe(b.ToolName, b.Arguments)</MudText>
+                </MudPaper>
+            </BlockRenderer>
+            <BlockRenderer TBlock="RichContentBlock" Context="b">
+                <MudPaper Elevation="1" Class="pa-2 my-1">
+                    <div class="md">@((MarkupString)Markdig.Markdown.ToHtml(b.RawText ?? "", Pipeline))</div>
+                </MudPaper>
+            </BlockRenderer>
+        </MessageListContent>
+    </ChatPage>
+</div>
+
+@code {
+    // DisableHtml() is load-bearing: without it raw HTML in a model response is passed through unescaped.
+    private static readonly Markdig.MarkdownPipeline Pipeline =
+        new Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build();
+
+    private UIAgent _agent = default!;
+    private HttpClient? _http;
+    private string _thread = "";
+
+    protected override void OnInitialized() => StartChat();
+
+    private void NewChat()
+    {
+        TearDown();
+        StartChat();
+    }
+
+    private void StartChat()
+    {
+        _thread = Guid.NewGuid().ToString("N");
+        var thread = _thread;
+
+        // A fresh token for THIS circuit's signed-in user is attached to every request (AgUiHttpClientFactory).
+        var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
+        _http = ClientFactory.CreateClient(baseAddress);
+        IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()));
+
+        _agent = new UIAgent(client, new ChatOptions { ConversationId = thread });
+    }
+
+    // Skill name and script/resource name come from the model's tool call; they are shown as text only (never trusted).
+    private static string Describe(string? tool, object? arguments)
+    {
+        var text = arguments is null ? "" : System.Text.Json.JsonSerializer.Serialize(arguments);
+        return text.Length > 300 ? text[..300] + "..." : text;
+    }
+
+    private void TearDown()
+    {
+        _agent?.Dispose();
+        _http?.Dispose();
+    }
+
+    public void Dispose() => TearDown();
+}
