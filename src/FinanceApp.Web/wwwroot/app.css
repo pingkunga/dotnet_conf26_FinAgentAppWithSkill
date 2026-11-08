@@ -36,3 +36,21 @@ h1:focus {
 .form-floating > .form-control-plaintext:focus::placeholder, .form-floating > .form-control:focus::placeholder {
     text-align: start;
 }
+
+/* Blazor AI Components (ChatPage): map its design tokens (--sc-ai-*) onto the MudBlazor theme so the chat follows
+   the app's colours, including dark mode. Only affects elements inside .sc-ai-root. */
+.sc-ai-root {
+    --sc-ai-font-family: var(--mud-typography-default-family, system-ui, sans-serif);
+    --sc-ai-color-bg: var(--mud-palette-surface);
+    --sc-ai-color-surface: var(--mud-palette-surface);
+    --sc-ai-color-surface-hover: var(--mud-palette-action-default-hover);
+    --sc-ai-color-text: var(--mud-palette-text-primary);
+    --sc-ai-color-text-secondary: var(--mud-palette-text-secondary);
+    --sc-ai-color-accent: var(--mud-palette-primary);
+    --sc-ai-color-accent-hover: var(--mud-palette-primary-darken);
+    --sc-ai-color-text-on-accent: var(--mud-palette-primary-text);
+    --sc-ai-color-border: var(--mud-palette-lines-default);
+    --sc-ai-color-bubble-user: var(--mud-palette-background-gray);
+    --sc-ai-color-bubble-user-text: var(--mud-palette-text-primary);
+    --sc-ai-color-bubble-assistant-text: var(--mud-palette-text-primary);
+}
