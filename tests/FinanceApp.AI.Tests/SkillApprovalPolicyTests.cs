@@ -53,6 +53,7 @@ public class SkillApprovalPolicyTests
     [Theory]
     [InlineData("scripts/project-savings.py")]
     [InlineData("scripts/project-debt-payoff.py")]
+    [InlineData("scripts/months-to-target.py")]
     public void SavingsCalculatorScript_GatedOnlyByTheExecuteScriptToggle(string scriptName)
     {
         var call = RunSkillScript("savings-calculator", scriptName);

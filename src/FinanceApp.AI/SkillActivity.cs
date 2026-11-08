@@ -119,6 +119,7 @@ public static class SkillActionClassifier
             [("budgeting", "contribute_to_goal")] = SkillActionKind.Write,
             [("savings-calculator", "scripts/project-savings.py")] = SkillActionKind.ExecuteScript,
             [("savings-calculator", "scripts/project-debt-payoff.py")] = SkillActionKind.ExecuteScript,
+            [("savings-calculator", "scripts/months-to-target.py")] = SkillActionKind.ExecuteScript,
         };
 
     public static SkillActionKind Classify(string? skillName, string? scriptName)

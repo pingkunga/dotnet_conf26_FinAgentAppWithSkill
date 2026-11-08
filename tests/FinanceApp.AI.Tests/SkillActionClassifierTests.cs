@@ -25,6 +25,7 @@ public class SkillActionClassifierTests
     [Theory]
     [InlineData("scripts/project-savings.py")]
     [InlineData("scripts/project-debt-payoff.py")]
+    [InlineData("scripts/months-to-target.py")]
     public void Classify_SavingsCalculatorScript_IsExecuteScript(string scriptName)
     {
         Assert.Equal(SkillActionKind.ExecuteScript,
