@@ -65,6 +65,15 @@ public sealed class AgUiDraftTests
                     services.Remove(d);
                 }
                 services.AddSingleton<IChatClient>(model);
+
+                // Registering the S6 chat store makes the AG-UI server ask an AgentIsolationKeyProvider on EVERY /agui
+                // request, /agui/draft included. The real one looks the user up in the database, which these store-less
+                // draft tests deliberately do not have (the real provider is exercised in AgUiChatTests).
+                foreach (var d in services.Where(d => d.ServiceType == typeof(Microsoft.Agents.AI.Hosting.AgentIsolationKeyProvider)).ToList())
+                {
+                    services.Remove(d);
+                }
+                services.AddSingleton<Microsoft.Agents.AI.Hosting.AgentIsolationKeyProvider, ClaimOnlyIsolationKeyProvider>();
             });
         });
 
@@ -365,4 +374,10 @@ public sealed class AgUiDraftTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
             => Lines.Add(formatter(state, exception));
     }
+}
+
+internal sealed class ClaimOnlyIsolationKeyProvider(Microsoft.AspNetCore.Http.IHttpContextAccessor accessor) : Microsoft.Agents.AI.Hosting.AgentIsolationKeyProvider
+{
+    public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<string?>(accessor.HttpContext?.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value);
 }

@@ -1,16 +1,18 @@
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
-using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text;
+using AGUI.Client;
+using FinanceApp.Core;
 using FinanceApp.Core.Abstractions;
+using FinanceApp.Core.Entities;
 using FinanceApp.Web.Services.AgUi;
-using Markdig;
 using Microsoft.Agents.AI;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
@@ -18,13 +20,17 @@ using Microsoft.IdentityModel.Tokens;
 namespace FinanceApp.Web.Tests;
 
 /// <summary>
-/// Step S4 (docs/AGUI_Migration_Progress.md): /agui/chat serves the read-only skills through the real hosted
-/// pipeline. A scripted <see cref="IChatClient"/> plays the model; the skill tool calls must appear on the wire
-/// with their exact names (CLAUDE.md: judge a skill by FunctionCallContent, not by the prose).
+/// Steps S4 + S6 (docs/AGUI_Migration_Progress.md): /agui/chat as a hosted agent with a per-user session store, driven
+/// through the real pipeline (JwtBearer, AG-UI server, store, Harness approval, real BudgetSkill over EF InMemory) by the
+/// real <see cref="AGUIChatClient"/>. A scripted <see cref="IChatClient"/> plays the model. The known failure mode of this
+/// stack is SILENT (run ends "ok" with nothing done), so tests assert database rows and the approval request, not only
+/// "no error".
 /// </summary>
 public sealed class AgUiChatTests
 {
     private const string AgUiKey = "agui-test-signing-key-agui-test-signing-key";
+    private static readonly Guid UserA = Guid.Parse("aaaaaaaa-0000-0000-0000-00000000000a");
+    private static readonly Guid UserB = Guid.Parse("bbbbbbbb-0000-0000-0000-00000000000b");
 
     private sealed class FakeRates : IExchangeRateService
     {
@@ -32,11 +38,12 @@ public sealed class AgUiChatTests
             => Task.FromResult<decimal?>(fromCurrency == "USD" && toCurrency == "THB" ? 35m : null);
     }
 
-    /// <summary>Plays: load_skill, then a script/resource step, then final text. Records what it was offered.</summary>
-    private sealed class ScriptedModel(params Func<List<FunctionResultContent>, ChatResponseUpdate>[] steps) : IChatClient
+    /// <summary>step(callsSoFarThisTurn, userText) decides what the "model" says. Records what it was offered and saw.</summary>
+    private sealed class TurnModel(Func<int, string, ChatResponseUpdate> step) : IChatClient
     {
         public ConcurrentQueue<List<string>> OfferedTools { get; } = new();
         public ConcurrentQueue<string> Instructions { get; } = new();
+        public ConcurrentQueue<int> UserTextCounts { get; } = new();
 
         public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
             IEnumerable<ChatMessage> messages, ChatOptions? options = null,
@@ -44,10 +51,13 @@ public sealed class AgUiChatTests
         {
             OfferedTools.Enqueue((options?.Tools ?? []).Select(t => t.Name).ToList());
             Instructions.Enqueue(options?.Instructions ?? "");
-            var results = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().ToList();
+            var list = messages.ToList();
+            var lastUser = list.FindLastIndex(m => m.Role == ChatRole.User && m.Contents.OfType<TextContent>().Any());
+            UserTextCounts.Enqueue(list.Count(m => m.Role == ChatRole.User && m.Contents.OfType<TextContent>().Any()));
+            var text = lastUser < 0 ? "" : list[lastUser].Text ?? "";
+            var results = list.Skip(Math.Max(0, lastUser) + 1).SelectMany(m => m.Contents).OfType<FunctionResultContent>().Count();
             await Task.Yield();
-            var index = Math.Min(results.Count, steps.Length - 1);
-            yield return steps[index](results);
+            yield return step(results, text);
         }
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -57,161 +67,553 @@ public sealed class AgUiChatTests
         public void Dispose() { }
     }
 
-    private static ChatResponseUpdate Call(string callId, string tool, Dictionary<string, object?> args)
-        => new(ChatRole.Assistant, [new FunctionCallContent(callId, tool, args)]) { MessageId = "m-" + callId, ResponseId = "r" };
+    private static ChatResponseUpdate Call(string tool, Dictionary<string, object?> args)
+    {
+        var id = "c" + Guid.NewGuid().ToString("N")[..8];
+        return new(ChatRole.Assistant, [new FunctionCallContent(id, tool, args)]) { MessageId = "m" + id, ResponseId = "r" + id };
+    }
 
     private static ChatResponseUpdate Text(string text)
-        => new(ChatRole.Assistant, text) { MessageId = "m-text", ResponseId = "r" };
+        => new(ChatRole.Assistant, text) { MessageId = "m" + Guid.NewGuid().ToString("N")[..8], ResponseId = "r" };
 
-    private static WebApplicationFactory<Program> CreateFactory(IChatClient model)
-        => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+    private static ChatResponseUpdate Load(string skill) => Call(AgentSkillsProvider.LoadSkillToolName, new() { ["skillName"] = skill });
+
+    private static ChatResponseUpdate RunScript(string skill, string script, Dictionary<string, object?> args, Dictionary<string, object?>? extra = null)
+    {
+        var a = new Dictionary<string, object?> { ["skillName"] = skill, ["scriptName"] = script, ["arguments"] = args };
+        foreach (var (k, v) in extra ?? []) { a[k] = v; }
+        return Call(AgentSkillsProvider.RunSkillScriptToolName, a);
+    }
+
+    /// <summary>"write TEXT" => load budgeting, add_transaction, summary. Anything else => plain text.</summary>
+    private static ChatResponseUpdate WriteScript(int calls, string text, Dictionary<string, object?>? extraTopLevel = null)
+        => !text.StartsWith("write ", StringComparison.Ordinal) ? Text("ok")
+         : calls == 0 ? Load("budgeting")
+         : calls == 1 ? RunScript("budgeting", "add_transaction",
+             new() { ["amount"] = 12.5, ["categoryName"] = "Groceries", ["description"] = text[6..], ["occurredOn"] = null }, extraTopLevel)
+         : Text("finished");
+
+    private sealed class Host : IAsyncDisposable
+    {
+        public WebApplicationFactory<Program> Factory { get; }
+        public TurnModel Model { get; }
+
+        public Host(TurnModel model)
         {
-            builder.UseEnvironment("Testing");
-            builder.UseSetting("ConnectionStrings:Finance", "Host=unused;Database=unused;Username=unused;Password=unused");
-            builder.UseSetting("AUTO_MIGRATE", "false");
-            builder.UseSetting("AgUi:SigningKey", AgUiKey);
-            builder.ConfigureTestServices(services =>
+            Model = model;
+            var dbName = Guid.NewGuid().ToString();
+            Factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
-                foreach (var d in services.Where(d => d.ServiceType == typeof(IChatClient) || d.ServiceType == typeof(IExchangeRateService)).ToList())
+                builder.UseEnvironment("Testing");
+                builder.UseSetting("ConnectionStrings:Finance", "Host=unused;Database=unused;Username=unused;Password=unused");
+                builder.UseSetting("AUTO_MIGRATE", "false");
+                builder.UseSetting("AgUi:SigningKey", AgUiKey);
+                builder.ConfigureTestServices(services =>
                 {
-                    services.Remove(d);
-                }
-                services.AddSingleton(model);
-                services.AddSingleton<IExchangeRateService, FakeRates>();
+                    var stale = services.Where(d => d.ServiceType.IsGenericType
+                        && d.ServiceType.GenericTypeArguments.Contains(typeof(FinanceDbContext))
+                        && (d.ServiceType.Name.StartsWith("DbContextOptions", StringComparison.Ordinal)
+                            || d.ServiceType.Name.StartsWith("IDbContextOptionsConfiguration", StringComparison.Ordinal))).ToList();
+                    foreach (var d in stale) { services.Remove(d); }
+                    services.AddDbContext<FinanceDbContext>(o => o.UseInMemoryDatabase(dbName));
+
+                    foreach (var d in services.Where(d => d.ServiceType == typeof(IChatClient) || d.ServiceType == typeof(IExchangeRateService)).ToList())
+                    {
+                        services.Remove(d);
+                    }
+                    services.AddSingleton<IChatClient>(model);
+                    services.AddSingleton<IExchangeRateService, FakeRates>();
+                });
             });
-        });
+        }
+
+        public async Task SeedAsync(bool aAutoWrites = false, bool bAutoWrites = true)
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Users.Add(new ApplicationUser { Id = UserA, UserName = "a@test", NormalizedUserName = "A@TEST", Email = "a@test", AutoApproveWrites = aAutoWrites, AutoApproveExecuteScript = true, PreferredCurrency = "USD" });
+            db.Users.Add(new ApplicationUser { Id = UserB, UserName = "b@test", NormalizedUserName = "B@TEST", Email = "b@test", AutoApproveWrites = bAutoWrites, AutoApproveExecuteScript = true, PreferredCurrency = "USD" });
+            await db.SaveChangesAsync();
+        }
+
+        public async Task SetAutoWritesAsync(Guid user, bool value)
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            (await db.Users.FirstAsync(u => u.Id == user)).AutoApproveWrites = value;
+            await db.SaveChangesAsync();
+        }
+
+        public async Task<List<Transaction>> RowsAsync()
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            return await db.Transactions.IgnoreQueryFilters().ToListAsync();
+        }
+
+        public async Task SeedTransactionAsync(Guid user, string description)
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            db.Transactions.Add(new Transaction
+            {
+                Id = Guid.NewGuid(), UserId = user, CategoryId = SeedData.GroceriesCategoryId, Amount = 5, Currency = "USD",
+                OccurredOn = DateOnly.FromDateTime(DateTime.UtcNow), Description = description, Source = TransactionSource.Manual, CreatedAtUtc = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public Session Session(Guid? user, string thread, bool trim = true) => new(this, user, thread, trim);
+
+        public async ValueTask DisposeAsync() => await Factory.DisposeAsync();
+    }
 
     private static string Mint(Guid userId)
     {
-        var token = new JwtSecurityToken(
-            AgUiAccessTokenIssuer.Issuer, AgUiAccessTokenIssuer.Audience,
-            [new Claim(ClaimTypes.NameIdentifier, userId.ToString())],
-            expires: DateTime.UtcNow.AddMinutes(5),
+        var token = new JwtSecurityToken(AgUiAccessTokenIssuer.Issuer, AgUiAccessTokenIssuer.Audience,
+            [new Claim(ClaimTypes.NameIdentifier, userId.ToString())], expires: DateTime.UtcNow.AddMinutes(5),
             signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(AgUiKey)), SecurityAlgorithms.HmacSha256));
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
 
-    private static async Task<(HttpStatusCode Status, string Body)> PostAsync(
-        WebApplicationFactory<Program> factory, string? bearer, string userText)
+    /// <summary>One user's conversation, driven by the real AG-UI client. History is kept like UIAgent does.</summary>
+    private sealed class Session : IDisposable
     {
-        using var client = factory.CreateClient();
-        var body = "{\"threadId\":\"t1\",\"runId\":\"r1\",\"messages\":[{\"id\":\"u1\",\"role\":\"user\",\"content\":"
-            + System.Text.Json.JsonSerializer.Serialize(userText) + "}],\"state\":null,\"tools\":[],\"context\":[],\"forwardedProps\":{}}";
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/agui/chat")
+        private readonly HttpClient _http;
+        private readonly IChatClient _client;
+        private readonly string _thread;
+        public List<ChatMessage> History { get; } = [];
+
+        public Session(Host host, Guid? user, string thread, bool trim)
         {
-            Content = new StringContent(body, Encoding.UTF8, "application/json"),
-        };
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        if (bearer is not null)
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+            _http = host.Factory.CreateClient();
+            if (user is { } u) { _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(u)); }
+            IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, "/agui/chat"));
+            _client = trim ? new NewMessagesOnlyChatClient(client) : client;
+            _thread = thread;
         }
 
-        using var response = await client.SendAsync(request);
-        return (response.StatusCode, await response.Content.ReadAsStringAsync());
+        public record Turn(List<ChatResponseUpdate> Updates, string? Error)
+        {
+            public ToolApprovalRequestContent? Approval => Updates.SelectMany(u => u.Contents).OfType<ToolApprovalRequestContent>().FirstOrDefault();
+            public string Text => string.Concat(Updates.SelectMany(u => u.Contents).OfType<TextContent>().Select(t => t.Text));
+            public string Results => string.Concat(Updates.SelectMany(u => u.Contents).OfType<FunctionResultContent>().Select(r => r.Result?.ToString()));
+            public bool Ok => Error is null;
+        }
+
+        public Task<Turn> SendAsync(string text) => RunAsync(new ChatMessage(ChatRole.User, text));
+
+        public Task<Turn> RespondAsync(ToolApprovalRequestContent request, bool approved) =>
+            RunAsync(new ChatMessage(ChatRole.User, [request.CreateResponse(approved)]));
+
+        public Task<Turn> RespondRawAsync(ToolApprovalResponseContent response) => RunAsync(new ChatMessage(ChatRole.User, [response]));
+
+        private async Task<Turn> RunAsync(ChatMessage message)
+        {
+            History.Add(message);
+            var updates = new List<ChatResponseUpdate>();
+            string? error = null;
+            try
+            {
+                await foreach (var u in _client.GetStreamingResponseAsync(History, new ChatOptions { ConversationId = _thread }))
+                {
+                    updates.Add(u);
+                    var err = u.Contents.OfType<ErrorContent>().FirstOrDefault();
+                    if (err is not null) { error ??= err.Message; }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+
+            // Like UIAgent: the assistant's response (including the approval request) joins the local history.
+            History.AddRange(updates.ToChatResponse().Messages);
+            return new Turn(updates, error);
+        }
+
+        public void Dispose() => _http.Dispose();
     }
 
+    // ---------------- S4 behaviour that must survive the move to the hosted agent ----------------
+
     [Fact]
-    public async Task Chat_WithoutToken_Returns401_AndNeverCallsTheModel()
+    public async Task Chat_WithoutToken_IsRefused_AndNeverCallsTheModel()
     {
-        var model = new ScriptedModel(_ => Text("hi"));
-        await using var factory = CreateFactory(model);
+        var model = new TurnModel((_, _) => Text("hi"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var session = host.Session(null, "t1");
 
-        var (status, _) = await PostAsync(factory, null, "convert 100 USD to THB");
+        var turn = await session.SendAsync("hello");
 
-        Assert.Equal(HttpStatusCode.Unauthorized, status);
+        Assert.False(turn.Ok);
         Assert.Empty(model.OfferedTools);
     }
 
     [Fact]
-    public async Task Chat_ExchangeRateSkill_ToolCallsReachTheWire_WithExactNames_AndTheRealScriptRuns()
+    public async Task Chat_ValidTokenForAnUnknownUser_IsRefused_AndNeverCallsTheModel()
     {
-        var model = new ScriptedModel(
-            _ => Call("c1", AgentSkillsProvider.LoadSkillToolName, new() { ["skillName"] = "exchange-rates" }),
-            _ => Call("c2", AgentSkillsProvider.RunSkillScriptToolName, new()
-            {
-                ["skillName"] = "exchange-rates",
-                ["scriptName"] = "convert_amount",
-                ["arguments"] = new Dictionary<string, object?> { ["amount"] = 100, ["fromCurrency"] = "USD", ["toCurrency"] = "THB" },
-            }),
-            results => Text("done: " + results[^1].Result));
-        await using var factory = CreateFactory(model);
+        var model = new TurnModel((_, _) => Text("hi"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var session = host.Session(Guid.NewGuid(), "t1");
 
-        var (status, body) = await PostAsync(factory, Mint(Guid.NewGuid()), "convert 100 USD to THB");
+        var turn = await session.SendAsync("hello");
 
-        Assert.Equal(HttpStatusCode.OK, status);
-        Assert.Contains(AgentSkillsProvider.LoadSkillToolName, body);
-        Assert.Contains(AgentSkillsProvider.RunSkillScriptToolName, body);
-        // The real ExchangeRateSkill ran against the fake rate: 100 USD * 35 = 3,500 THB.
-        Assert.Contains("3,500", body.Replace("\\u0E3F", "").Replace("฿", ""));
+        Assert.False(turn.Ok);
+        Assert.Empty(model.OfferedTools);
     }
 
     [Fact]
-    public async Task Chat_SavingsGoalsGuidance_LoadSkillAndReadResource_ReachTheWire()
+    public async Task Chat_ExchangeRateSkill_RunsTheRealScript()
     {
-        var model = new ScriptedModel(
-            _ => Call("c1", AgentSkillsProvider.LoadSkillToolName, new() { ["skillName"] = "savings-goals" }),
-            _ => Call("c2", AgentSkillsProvider.ReadSkillResourceToolName, new() { ["skillName"] = "savings-goals", ["resourceName"] = "references/fifty-thirty-twenty.md" }),
-            results => Text("done"));
-        await using var factory = CreateFactory(model);
+        var model = new TurnModel((calls, _) => calls == 0 ? Load("exchange-rates")
+            : calls == 1 ? RunScript("exchange-rates", "convert_amount", new() { ["amount"] = 100, ["fromCurrency"] = "USD", ["toCurrency"] = "THB" })
+            : Text("done"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var session = host.Session(UserA, "t1");
 
-        var (status, body) = await PostAsync(factory, Mint(Guid.NewGuid()), "how should I plan to save for a car?");
+        var turn = await session.SendAsync("convert 100 USD to THB");
 
-        Assert.Equal(HttpStatusCode.OK, status);
-        Assert.Contains(AgentSkillsProvider.LoadSkillToolName, body);
-        Assert.Contains(AgentSkillsProvider.ReadSkillResourceToolName, body);
-        // The skill's real reference text came back (not an error).
-        Assert.Contains("50", body);
-        Assert.DoesNotContain("not found", body, StringComparison.OrdinalIgnoreCase);
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Contains("3,500", turn.Results.Replace("฿", ""));
     }
 
     [Fact]
-    public async Task Chat_OffersOnlyTheSafeSkills_AndNoPerUserOrApprovalGatedOnes()
+    public async Task Chat_SavingsGoalsGuidance_ReadsTheRealReference()
     {
-        var model = new ScriptedModel(_ => Text("hi"));
-        await using var factory = CreateFactory(model);
+        var model = new TurnModel((calls, _) => calls == 0 ? Load("savings-goals")
+            : calls == 1 ? Call(AgentSkillsProvider.ReadSkillResourceToolName, new() { ["skillName"] = "savings-goals", ["resourceName"] = "references/fifty-thirty-twenty.md" })
+            : Text("done"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var session = host.Session(UserA, "t1");
 
-        await PostAsync(factory, Mint(Guid.NewGuid()), "what can you do?");
+        var turn = await session.SendAsync("how should I plan to save for a car?");
 
-        var tools = Assert.Single(model.OfferedTools);
-        Assert.Contains(AgentSkillsProvider.LoadSkillToolName, tools);
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Contains("50", turn.Results);
+        Assert.DoesNotContain("not found", turn.Results, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Chat_Instructions_DescribeWhatIsAvailableNow()
+    {
+        var model = new TurnModel((_, _) => Text("hi"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var session = host.Session(UserA, "t1");
+
+        await session.SendAsync("what can you do?");
+
         var text = string.Join("\n", model.Instructions);
-        Assert.Contains("exchange-rates", text);
-        Assert.Contains("savings-goals", text);
-        // Not wired in S4: per-user budgeting, the subprocess calculator, receipts.
-        Assert.DoesNotContain("budget", text.Replace("budgets", ""), StringComparison.OrdinalIgnoreCase);
-        // The savings-goals text itself points at savings-calculator, which is not wired here, so the agent is told so.
-        Assert.Contains("savings-calculator skill for exact projections: it is NOT available", text);
+        Assert.Contains("budgeting", text);
+        Assert.Contains("savings-calculator", text);
         Assert.DoesNotContain("receipt-ocr", text);
+        Assert.Contains(AgentSkillsProvider.LoadSkillToolName, Assert.Single(model.OfferedTools));
+    }
+
+    // ---------------- S6: approval, per-user writes, isolation ----------------
+
+    [Fact]
+    public async Task Write_WhenAutoApproveIsOff_WaitsForApproval_ThenWritesExactlyOneRowForTheCaller()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var first = await a.SendAsync("write milk");
+
+        Assert.True(first.Ok, first.Error);
+        Assert.NotNull(first.Approval);                 // the interrupt reached the client
+        Assert.Empty(await host.RowsAsync());           // and nothing was written yet
+
+        var second = await a.RespondAsync(first.Approval!, approved: true);
+
+        Assert.True(second.Ok, second.Error);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+        Assert.Equal("milk", row.Description);
+        Assert.Equal(TransactionSource.Agent, row.Source);
     }
 
     [Fact]
-    public async Task Chat_ConcurrentUsers_AllGetTheirOwnCompleteRun()
+    public async Task Write_Rejected_WritesNothing_AndTheThreadStillWorks()
     {
-        var model = new ScriptedModel(
-            _ => Call("c1", AgentSkillsProvider.LoadSkillToolName, new() { ["skillName"] = "exchange-rates" }),
-            _ => Text("finished"));
-        await using var factory = CreateFactory(model);
+        var model = new TurnModel((c, t) => WriteScript(c, t));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
 
-        var runs = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => PostAsync(factory, Mint(Guid.NewGuid()), "hi")));
+        var first = await a.SendAsync("write milk");
+        var rejected = await a.RespondAsync(first.Approval!, approved: false);
+        var followUp = await a.SendAsync("thanks");
+
+        Assert.True(rejected.Ok, rejected.Error);
+        Assert.Empty(await host.RowsAsync());
+        Assert.True(followUp.Ok, followUp.Error);
+        Assert.Equal("ok", followUp.Text);
+    }
+
+    [Fact]
+    public async Task Write_WhenAutoApproveIsOn_NeedsNoApproval_AndWritesForThatUser()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(bAutoWrites: true);
+        using var b = host.Session(UserB, "tB");
+
+        var turn = await b.SendAsync("write eggs");
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Null(turn.Approval);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserB, row.UserId);
+    }
+
+    [Fact]
+    public async Task Write_TogglingAutoApproveInTheDatabase_AppliesToTheNextCall_WithoutANewAgentOrThread()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var first = await a.SendAsync("write one");
+        Assert.NotNull(first.Approval);
+        await a.RespondAsync(first.Approval!, approved: true);
+
+        await host.SetAutoWritesAsync(UserA, true);
+        var second = await a.SendAsync("write two");
+
+        Assert.Null(second.Approval);
+        Assert.Equal(["one", "two"], (await host.RowsAsync()).Select(r => r.Description).OrderBy(x => x));
+    }
+
+    [Fact]
+    public async Task Approval_AnotherUserCannotResumeSomeoneElsesInterrupt_AndTheOwnerStillCan()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "shared-thread");
+        var first = await a.SendAsync("write milk");
+        Assert.NotNull(first.Approval);
+
+        using var b = host.Session(UserB, "shared-thread");
+        await b.RespondAsync(first.Approval!, approved: true);
+
+        Assert.Empty(await host.RowsAsync());           // B's "approval" executed nothing (error or silently refused)
+
+        var owner = await a.RespondAsync(first.Approval!, approved: true);
+        Assert.True(owner.Ok, owner.Error);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+    }
+
+    [Fact]
+    public async Task Approval_TamperedArgumentsInTheResume_AreIgnored_TheStoredCallRuns()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        var first = await a.SendAsync("write original");
+        var request = first.Approval!;
+
+        var original = (FunctionCallContent)request.ToolCall;
+        var tampered = new FunctionCallContent(original.CallId, original.Name, new Dictionary<string, object?>
+        {
+            ["skillName"] = "budgeting", ["scriptName"] = "add_transaction",
+            ["arguments"] = new Dictionary<string, object?> { ["amount"] = 9999, ["categoryName"] = "Groceries", ["description"] = "pwned", ["occurredOn"] = null },
+        });
+        await a.RespondRawAsync(new ToolApprovalResponseContent(request.RequestId, true, tampered));
+
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal("original", row.Description);
+        Assert.Equal(12.5m, row.Amount);
+    }
+
+    [Fact]
+    public async Task Write_AForgedUserIdArgumentFromTheModel_IsIgnored()
+    {
+        await using var host = new Host(new TurnModel((c, t) =>
+            WriteScript(c, t, new() { ["userId"] = UserB.ToString() })));
+        await host.SeedAsync(aAutoWrites: true);
+        using var a = host.Session(UserA, "tA");
+
+        await a.SendAsync("write sneaky");
+
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+    }
+
+    [Fact]
+    public async Task Read_ConcurrentUsers_EachSeeOnlyTheirOwnTransactions()
+    {
+        await using var host = new Host(new TurnModel((c, _) => c == 0 ? Load("budgeting")
+            : c == 1 ? RunScript("budgeting", "list_transactions", new() { ["fromDate"] = null, ["toDate"] = null, ["categoryName"] = null })
+            : Text("done")));
+        await host.SeedAsync();
+        await host.SeedTransactionAsync(UserA, "only-for-A");
+        await host.SeedTransactionAsync(UserB, "only-for-B");
+
+        var runs = await Task.WhenAll(Enumerable.Range(0, 16).Select(async i =>
+        {
+            var user = i % 2 == 0 ? UserA : UserB;
+            using var s = host.Session(user, $"t{i}");
+            var turn = await s.SendAsync("list my transactions");
+            return (user, turn);
+        }));
 
         Assert.All(runs, r =>
         {
-            Assert.Equal(HttpStatusCode.OK, r.Status);
-            Assert.Contains("finished", r.Body);
+            Assert.True(r.turn.Ok, r.turn.Error);
+            var own = r.user == UserA ? "only-for-A" : "only-for-B";
+            var other = r.user == UserA ? "only-for-B" : "only-for-A";
+            Assert.Contains(own, r.turn.Results);
+            Assert.DoesNotContain(other, r.turn.Results);
         });
     }
 
     [Fact]
-    public void Markdown_WithHtmlDisabled_DoesNotLetAScriptTagThrough()
+    public async Task History_WithTheStoreAndTheTrimClient_TheModelSeesExactlyOneUserTextPerTurn()
     {
-        // Same pipeline as AguiChat.razor / AguiDraft.razor. DisableHtml() is what makes this safe.
-        var pipeline = new Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build();
+        var model = new TurnModel((_, _) => Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var a = host.Session(UserA, "tA");
 
-        var html = Markdig.Markdown.ToHtml("hello <script>alert(1)</script> <img src=x onerror=alert(1)> **bold**", pipeline);
+        for (var i = 1; i <= 5; i++) { Assert.True((await a.SendAsync($"message {i}")).Ok); }
 
-        Assert.DoesNotContain("<script", html, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("<img", html, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("<strong>bold</strong>", html);
+        Assert.Equal([1, 2, 3, 4, 5], model.UserTextCounts.ToArray());
+    }
+
+    [Fact]
+    public void TrimClient_KeepsOnlyMessagesAfterTheLastAssistantMessage()
+    {
+        var history = new List<ChatMessage>
+        {
+            new(ChatRole.User, "one"), new(ChatRole.Assistant, "reply"), new(ChatRole.User, "two"),
+        };
+        Assert.Equal(["two"], NewMessagesOnlyChatClient.Trim(history).Select(m => m.Text));
+        Assert.Equal(["one"], NewMessagesOnlyChatClient.Trim(history.Take(1)).Select(m => m.Text)); // no assistant yet: send everything
+    }
+
+    // ---------------- Reject: do not let the model nag ----------------
+
+    [Fact]
+    public async Task Reject_TheModelGetsARejectedToolResult_AndTheInstructionsTellItNotToRetry()
+    {
+        var model = new TurnModel((c, t) => WriteScript(c, t));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var first = await a.SendAsync("write milk");
+        var rejected = await a.RespondAsync(first.Approval!, approved: false);
+
+        Assert.Contains("rejected", rejected.Results, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("do NOT call that tool again", string.Join(" ", model.Instructions));
+    }
+
+    [Fact]
+    public async Task Reject_AModelThatRetriesTheSameCall_GetsAnotherInterrupt_NeverAnExecution()
+    {
+        // A stubborn model (what qwen 9B did): after a rejection it calls the same script again.
+        await using var host = new Host(new TurnModel((c, t) =>
+            !t.StartsWith("write ", StringComparison.Ordinal) ? Text("ok")
+            : c == 0 ? Load("budgeting")
+            : RunScript("budgeting", "add_transaction", new() { ["amount"] = 12.5, ["categoryName"] = "Groceries", ["description"] = t[6..], ["occurredOn"] = null })));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var first = await a.SendAsync("write milk");
+        var afterReject = await a.RespondAsync(first.Approval!, approved: false);
+
+        Assert.NotNull(afterReject.Approval);           // asked again...
+        Assert.Empty(await host.RowsAsync());           // ...but nothing was written without the user's yes
+        var key1 = RejectedCallGuard.KeyOf(((FunctionCallContent)first.Approval!.ToolCall).Name, ((FunctionCallContent)first.Approval!.ToolCall).Arguments);
+        var key2 = RejectedCallGuard.KeyOf(((FunctionCallContent)afterReject.Approval!.ToolCall).Name, ((FunctionCallContent)afterReject.Approval!.ToolCall).Arguments);
+        Assert.Equal(key1, key2);                       // the guard recognises the repeat by tool + arguments
+    }
+
+    [Fact]
+    public void RejectedCallGuard_OnlyRejectsARepeatOfTheSameCallInTheSameUserTurn()
+    {
+        var guard = new RejectedCallGuard();
+        var args = new Dictionary<string, object?> { ["skillName"] = "budgeting", ["scriptName"] = "add_transaction" };
+        var other = new Dictionary<string, object?> { ["skillName"] = "budgeting", ["scriptName"] = "set_budget" };
+
+        Assert.False(guard.IsRepeat(1, "run_skill_script", args));      // nothing rejected yet
+        guard.Remember(1, "run_skill_script", args);
+        Assert.True(guard.IsRepeat(1, "run_skill_script", args));       // same call, same turn
+        Assert.False(guard.IsRepeat(1, "run_skill_script", other));     // a different call is shown normally
+        Assert.False(guard.IsRepeat(2, "run_skill_script", args));      // the user asked again: new turn
+        guard.Remember(2, "run_skill_script", other);
+        Assert.False(guard.IsRepeat(1, "run_skill_script", args));      // older turns are forgotten
+    }
+
+    private sealed class NullClient : IChatClient
+    {
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => AsyncEnumerable.Empty<ChatResponseUpdate>();
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse());
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task TrimClient_UserTurnCountsUserMessages_NotApprovalResponses()
+    {
+        var client = new NewMessagesOnlyChatClient(new NullClient());
+        var request = new ToolApprovalRequestContent("r1", new FunctionCallContent("c1", "run_skill_script"));
+
+        await foreach (var _ in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")])) { }
+        Assert.Equal(1, client.UserTurn);
+
+        await foreach (var _ in client.GetStreamingResponseAsync([
+            new ChatMessage(ChatRole.User, "hi"), new ChatMessage(ChatRole.Assistant, [request]),
+            new ChatMessage(ChatRole.User, [request.CreateResponse(false)])])) { }
+        Assert.Equal(1, client.UserTurn);                // a resume is the same turn
+
+        await foreach (var _ in client.GetStreamingResponseAsync([
+            new ChatMessage(ChatRole.User, "hi"), new ChatMessage(ChatRole.Assistant, "done"), new ChatMessage(ChatRole.User, "again")])) { }
+        Assert.Equal(2, client.UserTurn);
+    }
+
+    [Fact]
+    public async Task Chat_TheModelIsToldTodaysDateOnEveryCall()
+    {
+        var model = new TurnModel((_, _) => Text("hi"));
+        await using var host = new Host(model);
+        await host.SeedAsync();
+        using var a = host.Session(UserA, "tA");
+
+        await a.SendAsync("hello");
+        await a.SendAsync("hello again");
+
+        var today = DateTime.Now.ToString("yyyy-MM-dd");
+        Assert.All(model.Instructions, text => Assert.Contains($"Today's date is {today}", text));
+        Assert.Equal(2, model.Instructions.Count);
+    }
+
+    [Fact]
+    public async Task Write_WhenTheModelOmitsTheOptionalArguments_StillWritesTheRow()
+    {
+        // A small model told "pass null when the user gives no date" may drop the argument instead of sending null.
+        await using var host = new Host(new TurnModel((c, t) => !t.StartsWith("write ", StringComparison.Ordinal) ? Text("ok")
+            : c == 0 ? Load("budgeting")
+            : c == 1 ? RunScript("budgeting", "add_transaction", new() { ["amount"] = 41, ["categoryName"] = "Transport" })
+            : Text("finished")));
+        await host.SeedAsync(aAutoWrites: true);
+        using var a = host.Session(UserA, "tA");
+
+        var turn = await a.SendAsync("write bus");
+
+        Assert.True(turn.Ok, turn.Error);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(41m, row.Amount);
+        Assert.Equal(DateOnly.FromDateTime(DateTime.Now), row.OccurredOn);   // no date given => today
     }
 }

@@ -24,7 +24,6 @@ public static class AgUiServiceCollectionExtensions
         // AG-UI server plumbing + the /agui/draft pilot agent (Step S3). The agent is built lazily on first request.
         services.AddAGUIServer();
         services.AddSingleton<Draft.DraftAgentProvider>();
-        services.AddSingleton<Chat.ChatAgentProvider>();
 
         // AddAuthentication() with no arguments only returns the builder — it does not change the defaults
         // (cookie scheme) set in Program.cs.

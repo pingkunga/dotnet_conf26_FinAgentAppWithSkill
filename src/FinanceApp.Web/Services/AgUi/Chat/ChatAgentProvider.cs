@@ -1,4 +1,6 @@
 using FinanceApp.AI;
+using FinanceApp.Skills;
+using FinanceApp.Skills.Budgeting;
 using FinanceApp.Skills.ExchangeRates;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
@@ -6,41 +8,67 @@ using Microsoft.Extensions.AI;
 namespace FinanceApp.Web.Services.AgUi.Chat;
 
 /// <summary>
-/// The shared agent behind /agui/chat (Step S4). Deliberately limited to skills that touch NO per-user data:
-/// <c>exchange-rates</c> (public rates) and <c>savings-goals</c> (guidance text only, no scripts). Because nothing
-/// in it reads or writes anything user-specific, one instance can safely serve every user. Per-user skills
-/// (BudgetSkill, receipts, MCP) arrive in later steps, once the user is read per request (S7+).
+/// The shared agent behind /agui/chat (Steps S4, S6). One instance serves every user, so nothing user-specific may
+/// be captured when it is built: the skills that touch user data (<c>BudgetSkill</c>) resolve the caller from the
+/// current request's validated AG-UI token on every call, and the approval rule reads that user's toggles on every
+/// call (never at build time). Approval needs the hosted-agent path (<c>AddAIAgent</c> + session store + isolation,
+/// see <see cref="AgUiChatAgentExtensions"/>), which spikes S5/§17 showed is the only one whose approval resume works.
 /// Built lazily on first use so the app starts, and tests run, without an AI provider configured.
 /// </summary>
-public sealed class ChatAgentProvider(IServiceProvider services, IConfiguration configuration, ILoggerFactory loggerFactory)
+public sealed class ChatAgentProvider(
+    IServiceProvider services, IHttpContextAccessor httpContextAccessor, IConfiguration configuration, ILoggerFactory loggerFactory)
 {
+    public const string AgentName = "chat";
+
     public const string Instructions =
-        "You are a helpful personal finance assistant. In this chat you can convert currencies using the exchange-rates skill "
-        + "and give general savings-goal guidance using the savings-goals skill. You cannot see or change the user's own transactions, "
-        + "budgets, goals or receipts here: if asked, say that is not available in this chat yet. "
-        + "The savings-goals guidance mentions a savings-calculator skill for exact projections: it is NOT available in this chat, so if exact projections are requested say so instead of trying to use it. "
+        "You are a helpful personal finance assistant. You can manage the signed-in user's transactions and budgets with the budgeting skill "
+        + "(add/list transactions, set or transfer budgets, check budget status, contribute to savings goals), convert currencies with the exchange-rates skill, "
+        + "and give savings-goal guidance with the savings-goals skill; use the savings-calculator skill for exact savings or debt-payoff projections. "
+        + "You cannot see or change the user's receipts or monthly summaries here: if asked, say that is not available in this chat yet. "
+        + "Recording or changing data may be held for the user's approval. If a tool result says the call was rejected, the user declined it: "
+        + "do NOT call that tool again (with the same or changed arguments) in this turn; reply in one short sentence that it was not done and ask what they want to change. "
         + "Never claim to have information you did not actually get from a skill. Keep answers short.";
 
-    private readonly Lazy<AIAgent> agent = new(() => Build(services, configuration, loggerFactory));
+    /// <summary>The user of the CURRENT request, or an exception (fail closed). Never a tool/LLM argument.</summary>
+    private Guid ResolveUserId()
+    {
+        var context = httpContextAccessor.HttpContext
+            ?? throw new InvalidOperationException("No HTTP request: refusing to run a user-scoped skill without a user.");
+        var user = context.RequestServices.GetRequiredService<AgentRequestContext>().GetUserAsync().GetAwaiter().GetResult();
+        return user?.UserId ?? throw new InvalidOperationException("No authenticated AG-UI user: refusing to run a user-scoped skill.");
+    }
 
-    public AIAgent Agent => agent.Value;
+    /// <summary>For log lines only: the caller's id, or "-" (never throws; a missing user is refused elsewhere).</summary>
+    private string LoggedUser()
+    {
+        try { return ResolveUserId().ToString(); }
+        catch (InvalidOperationException) { return "-"; }
+    }
 
-    private static AIAgent Build(IServiceProvider services, IConfiguration configuration, ILoggerFactory loggerFactory)
+    private async ValueTask<bool> IsAutoApprovedAsync(ToolAutoApprovalRuleContext ctx)
+    {
+        var context = httpContextAccessor.HttpContext;
+        var user = context is null ? null : await context.RequestServices.GetRequiredService<AgentRequestContext>().GetUserAsync();
+        // No user: never auto-approve (the request is refused anyway).
+        return user is not null
+            && SkillApprovalPolicy.IsAutoApproved(ctx.FunctionCallContent, user.AutoApproveWrites, user.AutoApproveExecuteScript);
+    }
+
+    public AIAgent CreateAgent(string name)
     {
         var skillsRoot = Path.Combine(AppContext.BaseDirectory, "skills");
+        var scopeFactory = services.GetRequiredService<IServiceScopeFactory>();
 
         var skills = new AgentSkillsProviderBuilder()
-            // Class-based: scripts get_exchange_rate / convert_amount. Reads no per-user data.
-            .UseSkill(new ExchangeRateSkill(services.GetRequiredService<IServiceScopeFactory>()))
-            // File-based, guidance only (no scripts/ folder). The savings-calculator skill is NOT included: its script
-            // runs a subprocess and needs an approval step, which arrives in S6.
-            .UseFileSkill(Path.Combine(skillsRoot, "savings-goals"), options: null, scriptRunner: NoScriptsRunner)
+            .UseSkill(new BudgetSkill(scopeFactory, ResolveUserId))
+            .UseSkill(new ExchangeRateSkill(scopeFactory))
+            .UseFileSkill(Path.Combine(skillsRoot, "savings-goals"), options: null, scriptRunner: SubprocessScriptRunner.RunAsync)
+            .UseFileSkill(Path.Combine(skillsRoot, "savings-calculator"), options: null, scriptRunner: SubprocessScriptRunner.RunAsync)
             .UseOptions(o =>
             {
-                // Only read-only skills are wired, so nothing here needs approval.
                 o.DisableLoadSkillApproval = true;
                 o.DisableReadSkillResourceApproval = true;
-                o.DisableRunSkillScriptApproval = true;
+                o.DisableRunSkillScriptApproval = false; // every run_skill_script goes through the per-call rule below
             })
             .Build();
 
@@ -50,11 +78,12 @@ public sealed class ChatAgentProvider(IServiceProvider services, IConfiguration 
             model = new Draft.ModelInputLoggingChatClient(model, loggerFactory.CreateLogger("AgUi.ModelInput"));
         }
 
-        return new AgentFactory(model, loggerFactory).CreateAgent(skills, Instructions, name: "chat");
-    }
+        // Today's date goes in on every call (the agent is shared and built once).
+        model = new CurrentDateChatClient(model);
 
-    private static Task<object?> NoScriptsRunner(
-        AgentFileSkill skill, AgentFileSkillScript script, System.Text.Json.JsonElement? arguments,
-        IServiceProvider? serviceProvider, CancellationToken cancellationToken) =>
-        throw new NotSupportedException($"'{skill.Frontmatter.Name}' has no scripts; '{script.Name}' must never run.");
+        var approval = new ToolApprovalAgentOptions { AutoApprovalRules = [IsAutoApprovedAsync] };
+        var logging = services.GetService<SkillCallLoggingOptions>() ?? new SkillCallLoggingOptions();
+        return new AgentFactory(model, loggerFactory).CreateAgent(skills, Instructions, approval, name)
+            .WithSkillCallLogging(loggerFactory.CreateLogger(typeof(SkillCallLogging)), LoggedUser, logging);
+    }
 }

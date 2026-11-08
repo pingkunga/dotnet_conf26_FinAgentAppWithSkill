@@ -6,6 +6,7 @@ using FinanceApp.Web.Components;
 using FinanceApp.Web.Components.Account;
 using FinanceApp.Web.Services;
 using FinanceApp.Web.Services.AgUi;
+using FinanceApp.Web.Services.AgUi.Chat;
 using FinanceApp.Web.Services.ExchangeRates;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -47,6 +48,7 @@ builder.Services.AddAuthentication(options =>
 
     // AG-UI authentication setup
     builder.Services.AddAgUiAuth();
+    builder.AddAgUiChatAgent();
 
     builder.Services.AddIdentityCore<ApplicationUser>(options =>
     {

@@ -31,8 +31,9 @@ public static class AgUiEndpoints
         group.MapAGUIServer("/draft", (HttpContext ctx) => ctx.RequestServices.GetRequiredService<Draft.DraftAgentProvider>().Agent)
             .WithMetadata(new AGUIStreamOptions().MapResultAsStateSnapshot(Draft.DraftTools.UpdateDraftName));
 
-        // S4: shared read-only chat (exchange-rates + savings-goals guidance). No per-user data, no session store.
-        group.MapAGUIServer("/chat", (HttpContext ctx) => ctx.RequestServices.GetRequiredService<Chat.ChatAgentProvider>().Agent);
+        // S6: the shared chat agent (budgeting, exchange-rates, savings-*) as a hosted agent with a per-user session
+        // store. Writes wait for the user's approval according to THIS request's user toggles.
+        group.MapAGUIServer(app.Services.GetRequiredService<Chat.ChatAgentRegistration>().Builder, "/chat");
 
         if (DiagnosticsEnabled(app.Configuration, app.Environment))
         {
