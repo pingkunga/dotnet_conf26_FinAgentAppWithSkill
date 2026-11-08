@@ -1,0 +1,190 @@
+@page "/agui-draft"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IDisposable
+@using System.Text.Json
+@using AGUI.Client
+@using FinanceApp.Web.Services.AgUi
+@using FinanceApp.Web.Services.AgUi.Draft
+@using Markdig
+@using Microsoft.AspNetCore.Components.AI
+@using Microsoft.Extensions.AI
+@inject AgUiHttpClientFactory ClientFactory
+@inject NavigationManager Nav
+@inject ISnackbar Snackbar
+
+<PageTitle>AG-UI draft (pilot)</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-1">AG-UI pilot: shared form + frontend tools</MudText>
+<MudText Typo="Typo.caption" Class="mb-3">
+    Sample data only (nothing is saved). The agent fills the form; you can edit it too and the agent sees your edits on the next message.
+    Thread: @_thread
+</MudText>
+
+<MudGrid>
+    <MudItem xs="12" md="5">
+        <MudPaper Class="pa-4 mb-3" Elevation="3">
+            <MudText Typo="Typo.h6">Transaction draft (shared state)</MudText>
+            <MudNumericField T="decimal" @bind-Value="Amount" Label="Amount" Variant="Variant.Outlined" Immediate="true" />
+            <MudTextField T="string" @bind-Value="Category" Label="Category" Variant="Variant.Outlined" Immediate="true" />
+            <MudTextField T="string" @bind-Value="Note" Label="Note" Variant="Variant.Outlined" Immediate="true" />
+            <MudText Typo="Typo.caption" Class="mt-2">state: @JsonSerializer.Serialize(_agent.State.Value.Draft, Web)</MudText>
+        </MudPaper>
+
+        <MudPaper Class="pa-4" Elevation="3">
+            <MudText Typo="Typo.h6">Transactions (sample)</MudText>
+            <MudText Typo="Typo.caption">The agent filters this table with the set_filter / clear_filter tools, which run here in your circuit.</MudText>
+            <div class="my-2">
+                <MudChip T="string" Color="Color.Info" Size="Size.Small">category: @(_filterCategory ?? "all")</MudChip>
+                @if (_filterCategory is not null)
+                {
+                    <MudButton Size="Size.Small" OnClick="ClearFilter">clear</MudButton>
+                }
+            </div>
+            <MudSimpleTable Dense="true">
+                <thead><tr><th>Date</th><th>Category</th><th>Amount</th></tr></thead>
+                <tbody>
+                @foreach (var t in Visible)
+                {
+                    <tr><td>@t.Date</td><td>@t.Category</td><td>@t.Amount.ToString("N0")</td></tr>
+                }
+                </tbody>
+            </MudSimpleTable>
+        </MudPaper>
+    </MudItem>
+
+    <MudItem xs="12" md="7">
+        <div style="height:80vh">
+            <ChatPage @key="_thread" Agent="_agent" Placeholder="e.g. I had lunch for 120 baht / show my Transport spending">
+                <Header>
+                    <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
+                </Header>
+                <MessageListContent>
+                    <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b">
+                        <MudChip T="string" Size="Size.Small" Color="@(b.HasResult ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.Build">
+                            @b.ToolName · @(b.HasResult ? "done" : "running")
+                        </MudChip>
+                    </BlockRenderer>
+                    <BlockRenderer TBlock="RichContentBlock" Context="b">
+                        <MudPaper Elevation="1" Class="pa-2 my-1">
+                            <div class="md">@((MarkupString)Markdig.Markdown.ToHtml(b.RawText ?? "", Pipeline))</div>
+                        </MudPaper>
+                    </BlockRenderer>
+                </MessageListContent>
+            </ChatPage>
+        </div>
+    </MudItem>
+</MudGrid>
+
+@code {
+    private sealed record Tx(string Date, string Category, decimal Amount);
+
+    private static readonly Tx[] All =
+    [
+        new("11-01", "Food", 85), new("11-02", "Transport", 40), new("11-03", "Food", 220), new("11-04", "Fun", 600),
+        new("11-05", "Transport", 35), new("11-06", "Food", 95), new("11-07", "Fun", 150),
+    ];
+
+    // DisableHtml() is load-bearing: without it raw HTML in a model response is passed through unescaped.
+    private static readonly Markdig.MarkdownPipeline Pipeline =
+        new Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build();
+
+    private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+    private string? _filterCategory;
+    private UIAgent<DraftState> _agent = default!;
+    private HttpClient? _http;
+    private IDisposable? _sub;
+    private string _thread = "";
+
+    private IEnumerable<Tx> Visible => _filterCategory is null
+        ? All
+        : All.Where(t => string.Equals(t.Category, _filterCategory, StringComparison.OrdinalIgnoreCase));
+
+    // Form <-> shared state: every edit replaces the state object, which goes out with the next request.
+    private decimal Amount { get => _agent.State.Value.Draft.Amount; set => Edit(d => d.Amount = value); }
+    private string Category { get => _agent.State.Value.Draft.Category; set => Edit(d => d.Category = value ?? ""); }
+    private string Note { get => _agent.State.Value.Draft.Note; set => Edit(d => d.Note = value ?? ""); }
+
+    private void Edit(Action<ClientDraft> change)
+    {
+        var d = _agent.State.Value.Draft;
+        var copy = new ClientDraft { Amount = d.Amount, Category = d.Category, Note = d.Note };
+        change(copy);
+        _agent.State.Value = new DraftState { Draft = copy };
+    }
+
+    private void ClearFilter() => _filterCategory = null;
+
+    protected override void OnInitialized() => StartChat();
+
+    private void NewChat()
+    {
+        TearDown();
+        _filterCategory = null;
+        StartChat();
+    }
+
+    private void StartChat()
+    {
+        _thread = Guid.NewGuid().ToString("N");
+        var thread = _thread;
+
+        // The client attaches a fresh token for THIS circuit's signed-in user on every request (AgUiHttpClientFactory).
+        var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
+        _http = ClientFactory.CreateClient(baseAddress);
+        IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/draft").ToString()));
+
+        // Frontend tools run HERE (in the circuit). Their arguments are untrusted model output; the enum keeps the
+        // schema strict, and these tools only change what this page shows.
+        var setFilter = AIFunctionFactory.Create(
+            (TxCategory category) =>
+            {
+                _filterCategory = category.ToString();
+                _ = InvokeAsync(() => { Snackbar.Add($"Agent set filter: {_filterCategory}", Severity.Info); StateHasChanged(); });
+                return $"filter set to {_filterCategory}";
+            },
+            DraftTools.SetFilterName, "Show only one category in the Transactions table.");
+        var clearFilter = AIFunctionFactory.Create(
+            () =>
+            {
+                _filterCategory = null;
+                _ = InvokeAsync(() => { Snackbar.Add("Agent cleared the filter", Severity.Info); StateHasChanged(); });
+                return "filter cleared, showing all transactions";
+            },
+            DraftTools.ClearFilterName, "Remove the category filter so the Transactions table shows all transactions.");
+
+        _agent = new UIAgent<DraftState>(client, o =>
+        {
+            o.ChatOptions = new ChatOptions
+            {
+                ConversationId = thread,
+                Tools = [setFilter, clearFilter],
+                // UIAgent<T> does NOT send its state by itself: without this the server never sees the user's edits.
+                RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
+                {
+                    ThreadId = thread,
+                    State = JsonSerializer.SerializeToElement(_agent.State.Value, Web),
+                },
+            };
+            o.StateMapper = c =>
+            {
+                if (c.Update.RawRepresentation is AGUI.Abstractions.StateSnapshotEvent snap
+                    && snap.Snapshot.Deserialize<DraftState>(Web) is { } state)
+                {
+                    c.SetState(state);
+                }
+            };
+        }, new DraftState());
+        _sub = _agent.State.OnChanged(() => InvokeAsync(StateHasChanged));
+    }
+
+    private void TearDown()
+    {
+        _sub?.Dispose();
+        _agent?.Dispose();
+        _http?.Dispose();
+    }
+
+    public void Dispose() => TearDown();
+}

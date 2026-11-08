@@ -135,7 +135,11 @@ if (!app.Environment.IsDevelopment())
     // The default HSTS value is 30 days. You may want to change this for production scenarios, see https://aka.ms/aspnetcore-hsts.
     app.UseHsts();
 }
-app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
+// Not for /agui: that is an API. Re-executing a rejected POST against a Razor page trips antiforgery and turns a
+// 401 into a 400, so AG-UI clients must see the plain status code.
+app.UseWhen(
+    context => !context.Request.Path.StartsWithSegments("/agui"),
+    branch => branch.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true));
 app.UseHttpsRedirection();
 
 app.UseAuthentication();
@@ -147,7 +151,7 @@ app.MapStaticAssets();
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 
-// Login/Register/Manage/Logout endpoints for the Components/Account/** pages (docs/spec.md §2a point 6).
+// Login/Register/Manage/Logout endpoints for the Components/Account/** pages
 app.MapAdditionalIdentityEndpoints();
 
 // AG-UI endpoints live under /agui and accept ONLY the short-lived bearer token (AgUiAccessTokenIssuer), never

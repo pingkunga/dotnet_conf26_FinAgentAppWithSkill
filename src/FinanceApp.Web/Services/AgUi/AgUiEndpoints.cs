@@ -1,3 +1,6 @@
+using AGUI.Server;
+using Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
+
 namespace FinanceApp.Web.Services.AgUi;
 
 public static class AgUiEndpoints
@@ -23,6 +26,10 @@ public static class AgUiEndpoints
 
         // No database access, no user lookup: proves only that the token is valid.
         group.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+
+        // pilot: shared-state form + frontend tools. No session store: the client resends the history.
+        group.MapAGUIServer("/draft", (HttpContext ctx) => ctx.RequestServices.GetRequiredService<Draft.DraftAgentProvider>().Agent)
+            .WithMetadata(new AGUIStreamOptions().MapResultAsStateSnapshot(Draft.DraftTools.UpdateDraftName));
 
         if (DiagnosticsEnabled(app.Configuration, app.Environment))
         {
