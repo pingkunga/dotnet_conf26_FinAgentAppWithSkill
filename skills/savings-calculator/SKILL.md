@@ -37,11 +37,31 @@ before calling the script.
 When you get the result back, state the exact number the script returned — don't round more than the user's
 question calls for, and don't re-derive or sanity-check it with your own mental math.
 
+**Do not use this script to find out how many months a plan needs.** Guessing a month count and re-running it
+again and again is slow and wrong for the user (every run needs their approval). For "how many months to reach
+X" use `scripts/months-to-target.py` below, once.
+
 After stating the number, consider whether the user would also benefit from qualitative guidance — is this
 goal realistic, how should they prioritize it against other goals, what could they change. If so, **load the
 `savings-goals` skill** and read whichever of its two references fits, rather than inventing advice
 yourself: `references/compound-interest.md` for growth intuition, `references/fifty-thirty-twenty.md` for
 affordability questions.
+
+## Script: `scripts/months-to-target.py`
+
+Use this when the user asks **how many months (or how long) it takes to reach a target amount**. Call
+`run_skill_script` with `scriptName` set to exactly `scripts/months-to-target.py` (full relative path).
+
+Run it with four **positional string arguments**, in this exact order:
+
+1. `current_amount` — amount already saved, e.g. `"0"`
+2. `monthly_contribution` — planned monthly deposit, e.g. `"5000"`
+3. `annual_rate_pct` — expected annual return as a percent, e.g. `"5"`; `"0"` if none
+4. `target_amount` — the amount to reach, e.g. `"840000"`
+
+It prints the whole number of months needed and the balance at that point. If the target can never be reached
+(for example a zero contribution with no growth), it returns an error: tell the user the monthly contribution
+needs to increase — do not retry with other numbers on your own. Call it once and state its result.
 
 ## Script: `scripts/project-debt-payoff.py`
 

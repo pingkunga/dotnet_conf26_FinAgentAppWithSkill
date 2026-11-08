@@ -119,6 +119,76 @@ public sealed class SubprocessScriptRunnerTests
         Assert.Contains("120000", result.Replace(",", ""));
     }
 
+    [Theory]
+    [InlineData("""["0", "5000", "0", "840000"]""", "168", "840000.00")]                // no growth: 840000 / 5000 = 168 months
+    [InlineData("""["1000", "100", "0", "1000"]""", "0", "1000.00")]                     // already there: 0 months
+    [InlineData("""["0", "1000", "0", "2500"]""", "3", "3000.00")]                       // rounds up to whole months
+    public async Task RunAsync_MonthsToTarget_GivesTheAnswerInOneCall(string args, string months, string balance)
+    {
+        if (!IsOnPath(SubprocessScriptRunner.PythonCommand))
+        {
+            return;
+        }
+
+        var (skill, script) = await DiscoverScriptAsync(
+            Path.Combine(AppContext.BaseDirectory, "skills", "savings-calculator"), "scripts/months-to-target.py");
+        using var json = JsonDocument.Parse(args);
+
+        var result = Assert.IsType<string>(await SubprocessScriptRunner.RunAsync(
+            skill, script, json.RootElement, null, CancellationToken.None));
+
+        Assert.Contains($": {months} (", result);
+        Assert.Contains(balance, result);
+    }
+
+    [Fact]
+    public async Task RunAsync_MonthsToTarget_WithGrowth_AgreesWithProjectSavings()
+    {
+        if (!IsOnPath(SubprocessScriptRunner.PythonCommand))
+        {
+            return;
+        }
+
+        var root = Path.Combine(AppContext.BaseDirectory, "skills", "savings-calculator");
+        var (skill, months) = await DiscoverScriptAsync(root, "scripts/months-to-target.py");
+        var (_, project) = await DiscoverScriptAsync(root, "scripts/project-savings.py");
+
+        using var a = JsonDocument.Parse("""["1000", "300", "6", "20000"]""");
+        var answer = Assert.IsType<string>(await SubprocessScriptRunner.RunAsync(skill, months, a.RootElement, null, CancellationToken.None));
+        var n = int.Parse(System.Text.RegularExpressions.Regex.Match(answer, @": (\d+) \(").Groups[1].Value);
+
+        // Projecting n months reaches the target; one month fewer does not.
+        decimal Balance(string text) => decimal.Parse(
+            System.Text.RegularExpressions.Regex.Match(text, @": ([\d.]+)$").Groups[1].Value,
+            System.Globalization.CultureInfo.InvariantCulture);
+        async Task<decimal> ProjectAsync(int m)
+        {
+            using var args = JsonDocument.Parse($"[\"1000\", \"300\", \"6\", \"{m}\"]");
+            return Balance(Assert.IsType<string>(await SubprocessScriptRunner.RunAsync(skill, project, args.RootElement, null, CancellationToken.None)).Trim());
+        }
+
+        Assert.True(await ProjectAsync(n) >= 20000m);
+        Assert.True(await ProjectAsync(n - 1) < 20000m);
+    }
+
+    [Fact]
+    public async Task RunAsync_MonthsToTarget_UnreachableTarget_ReportsAnError()
+    {
+        if (!IsOnPath(SubprocessScriptRunner.PythonCommand))
+        {
+            return;
+        }
+
+        var (skill, script) = await DiscoverScriptAsync(
+            Path.Combine(AppContext.BaseDirectory, "skills", "savings-calculator"), "scripts/months-to-target.py");
+        using var json = JsonDocument.Parse("""["0", "0", "0", "100"]""");
+
+        var result = Assert.IsType<string>(await SubprocessScriptRunner.RunAsync(
+            skill, script, json.RootElement, null, CancellationToken.None));
+
+        Assert.Contains("not reached", result);
+    }
+
     private static bool IsOnPath(string command)
     {
         var extensions = OperatingSystem.IsWindows() ? new[] { ".exe", ".cmd", ".bat" } : new[] { "" };

@@ -14,6 +14,12 @@ month, so a contribution made in month 1 compounds for the full remaining period
 in the final month barely compounds at all. This is why contributing earlier matters more than contributing
 the same total amount later — the earlier money has more months to compound.
 
+## Time to a target: `months-to-target.py`
+
+The same monthly rule as above, run forward one month at a time until the balance reaches the target: add that
+month's contribution, then apply one month of interest. The number of months it took is the answer. It stops
+with an error after 100 years, which is how an unreachable target (no contribution, no growth) is reported.
+
 ## Payoff: `project-debt-payoff.py`
 
 Each month, interest accrues on whatever balance is left, and the fixed payment first covers that month's
