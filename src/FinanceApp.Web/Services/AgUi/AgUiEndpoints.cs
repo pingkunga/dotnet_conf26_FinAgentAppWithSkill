@@ -1,0 +1,44 @@
+namespace FinanceApp.Web.Services.AgUi;
+
+public static class AgUiEndpoints
+{
+    /// <summary>
+    /// Determines whether AG-UI diagnostics are enabled based on configuration and environment.
+    /// </summary>
+    /// <param name="configuration"></param>
+    /// <param name="environment"></param>
+    /// <returns></returns>
+    public static bool DiagnosticsEnabled(IConfiguration configuration, IHostEnvironment environment)
+        => configuration.GetValue("AgUi:EnableDiagnostics", environment.IsDevelopment());
+
+    /// <summary>
+    /// Maps the AG-UI endpoint group. Everything under /agui requires the bearer policy (the Identity cookie is
+    /// never accepted here). Agents are added to this group in later steps.    
+    /// </summary>
+    /// <param name="app"></param>
+    /// <returns></returns>
+    public static IEndpointRouteBuilder MapAgUiEndpoints(this WebApplication app)
+    {
+        var group = app.MapGroup("/agui").RequireAuthorization(AgUiAccessTokenIssuer.Policy);
+
+        // No database access, no user lookup: proves only that the token is valid.
+        group.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+
+        if (DiagnosticsEnabled(app.Configuration, app.Environment))
+        {
+            // Echoes the identity the server resolved for THIS request. Never accepts an id from the caller.
+            group.MapGet("/whoami", async (AgentRequestContext context) =>
+                await context.GetUserAsync() is { } user
+                    ? Results.Ok(new
+                    {
+                        userId = user.UserId,
+                        autoApproveWrites = user.AutoApproveWrites,
+                        autoApproveExecuteScript = user.AutoApproveExecuteScript,
+                        preferredCurrency = user.PreferredCurrency,
+                    })
+                    : Results.Unauthorized());
+        }
+
+        return app;
+    }
+}

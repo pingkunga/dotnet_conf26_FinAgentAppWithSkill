@@ -151,9 +151,8 @@ app.MapRazorComponents<App>()
 app.MapAdditionalIdentityEndpoints();
 
 // AG-UI endpoints live under /agui and accept ONLY the short-lived bearer token (AgUiAccessTokenIssuer), never
-// the Identity cookie. Step S1 only proves the auth wiring; agents are mapped here in later steps.
-app.MapGet("/agui/health", () => Results.Ok(new { status = "ok" }))
-    .RequireAuthorization(AgUiAccessTokenIssuer.Policy);
+// the Identity cookie. Agents are mapped into this group in later steps (see AgUiEndpoints).
+app.MapAgUiEndpoints();
 
 app.Run();
 

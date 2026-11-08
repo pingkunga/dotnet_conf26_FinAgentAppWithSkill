@@ -1,0 +1,179 @@
+@page "/agui-diagnostics"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@using System.Net
+@using System.Text.Json
+@using FinanceApp.Core.Abstractions
+@using FinanceApp.Web.Services.AgUi
+@inject ICurrentUserAccessor CurrentUser
+@inject AgUiHttpClientFactory ClientFactory
+@inject NavigationManager Nav
+@inject IConfiguration Configuration
+@inject IHostEnvironment Environment
+
+<PageTitle>AG-UI diagnostics</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-2">AG-UI diagnostics</MudText>
+
+@if (!AgUiEndpoints.DiagnosticsEnabled(Configuration, Environment))
+{
+    <MudAlert Severity="Severity.Info">
+        Diagnostics are disabled outside Development. Set <code>AgUi:EnableDiagnostics=true</code> to enable them.
+    </MudAlert>
+    return;
+}
+
+<MudText Class="mb-3">
+    This page calls this app's own <code>/agui</code> endpoints from your circuit with a short-lived bearer token and
+    shows what the server resolved. It proves that the server identifies you from the signed token, not from anything the page sends.
+</MudText>
+
+<MudPaper Class="pa-4 mb-4">
+    <MudText Typo="Typo.subtitle2">Your user id (from this signed-in session)</MudText>
+    <MudText Class="mb-3"><code>@(CurrentUser.UserId?.ToString() ?? "(not signed in)")</code></MudText>
+    <MudText Typo="Typo.caption" Class="mb-3">Calling: @(baseAddress?.ToString() ?? "-")</MudText>
+    <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="RunChecksAsync" Disabled="running">
+        @(running ? "Running..." : "Run checks")
+    </MudButton>
+</MudPaper>
+
+@if (results.Count > 0)
+{
+    <MudSimpleTable Dense="true" Class="mb-4">
+        <thead>
+            <tr><th></th><th>Check</th><th>Expected</th><th>Got</th></tr>
+        </thead>
+        <tbody>
+        @foreach (var r in results)
+        {
+            <tr>
+                <td>@(r.Passed ? "PASS" : "FAIL")</td>
+                <td>@r.Name</td>
+                <td>@r.Expected</td>
+                <td>@r.Got</td>
+            </tr>
+        }
+        </tbody>
+    </MudSimpleTable>
+}
+
+@if (whoamiJson is not null)
+{
+    <MudText Typo="Typo.subtitle2">/agui/whoami response</MudText>
+    <pre>@whoamiJson</pre>
+}
+
+@code {
+    private sealed record CheckResult(string Name, string Expected, string Got, bool Passed);
+
+    private readonly List<CheckResult> results = [];
+    private Uri? baseAddress;
+    private string? whoamiJson;
+    private bool running;
+
+    protected override void OnInitialized() => baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
+
+    private async Task RunChecksAsync()
+    {
+        running = true;
+        results.Clear();
+        whoamiJson = null;
+        StateHasChanged();
+
+        try
+        {
+            await RunAsync();
+        }
+        catch (Exception ex)
+        {
+            results.Add(new CheckResult("Run checks", "completes", ex.GetType().Name + ": " + ex.Message, false));
+        }
+        finally
+        {
+            running = false;
+        }
+    }
+
+    private async Task RunAsync()
+    {
+        var circuitUser = CurrentUser.UserId;
+        if (circuitUser is null)
+        {
+            results.Add(new CheckResult("Signed in", "a user id", "none", false));
+            return;
+        }
+
+        using var authed = ClientFactory.CreateClient(baseAddress!);
+        using var anonymous = ClientFactory.CreateAnonymousClient(baseAddress!);
+
+        // 1. valid token -> health
+        var health = await TryGetAsync(authed, "agui/health");
+        results.Add(new CheckResult("GET /agui/health with your token", "200", health.Status, health.Status == "200"));
+
+        // 2. valid token -> whoami returns exactly the circuit's user
+        var whoami = await TryGetAsync(authed, "agui/whoami");
+        string? serverUserId = null;
+        if (whoami.Body is not null && whoami.Status == "200")
+        {
+            whoamiJson = whoami.Body;
+            using var doc = JsonDocument.Parse(whoami.Body);
+            serverUserId = doc.RootElement.TryGetProperty("userId", out var id) ? id.GetString() : null;
+        }
+        var matches = string.Equals(serverUserId, circuitUser.Value.ToString(), StringComparison.OrdinalIgnoreCase);
+        results.Add(new CheckResult("GET /agui/whoami: server user id equals your user id", "same id", serverUserId ?? whoami.Status, matches));
+
+        // 3. no token at all
+        var noToken = await TryGetAsync(anonymous, "agui/whoami");
+        results.Add(new CheckResult("GET /agui/whoami with no token", "401", noToken.Status, noToken.Status == "401"));
+
+        // 4. the real token with its signature damaged
+        var tampered = Tamper(ClientFactory.IssueTokenForCurrentUser());
+        var tamperedResult = await TryGetAsync(anonymous, "agui/whoami", tampered);
+        results.Add(new CheckResult("GET /agui/whoami with a tampered token", "401", tamperedResult.Status, tamperedResult.Status == "401"));
+
+        // 5. a different user id supplied by the caller must be ignored (the server uses the token only)
+        var otherId = Guid.NewGuid();
+        var forged = await TryGetAsync(authed, $"agui/whoami?userId={otherId}", extraHeaders: new() { ["X-User-Id"] = otherId.ToString() });
+        string? forgedServerUser = null;
+        if (forged.Body is not null && forged.Status == "200")
+        {
+            using var doc = JsonDocument.Parse(forged.Body);
+            forgedServerUser = doc.RootElement.TryGetProperty("userId", out var id) ? id.GetString() : null;
+        }
+        var ignored = string.Equals(forgedServerUser, circuitUser.Value.ToString(), StringComparison.OrdinalIgnoreCase);
+        results.Add(new CheckResult("whoami with a forged userId in query + header", "still your id", forgedServerUser ?? forged.Status, ignored));
+    }
+
+    private static string Tamper(string jwt)
+    {
+        // Replace the last character of the signature with a different valid base64url character.
+        var last = jwt[^1];
+        return jwt[..^1] + (last == 'A' ? 'B' : 'A');
+    }
+
+    private static async Task<(string Status, string? Body)> TryGetAsync(
+        HttpClient client, string path, string? bearer = null, Dictionary<string, string>? extraHeaders = null)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        if (bearer is not null)
+        {
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearer);
+        }
+        foreach (var (key, value) in extraHeaders ?? [])
+        {
+            request.Headers.TryAddWithoutValidation(key, value);
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var response = await client.SendAsync(request, cts.Token);
+            var body = await response.Content.ReadAsStringAsync(cts.Token);
+            return (((int)response.StatusCode).ToString(), body);
+        }
+        catch (Exception ex)
+        {
+            return (ex.GetType().Name, null);
+        }
+    }
+}

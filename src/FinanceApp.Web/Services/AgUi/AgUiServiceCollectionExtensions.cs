@@ -16,6 +16,11 @@ public static class AgUiServiceCollectionExtensions
         services.AddSingleton<AgUiSigningKey>();
         services.AddSingleton<AgUiAccessTokenIssuer>();
 
+        // Per-request identity for /agui, and the per-circuit client that calls it (Step S2).
+        services.AddHttpContextAccessor();
+        services.AddScoped<AgentRequestContext>();
+        services.AddScoped<AgUiHttpClientFactory>();
+
         // AddAuthentication() with no arguments only returns the builder — it does not change the defaults
         // (cookie scheme) set in Program.cs.
         services.AddAuthentication()

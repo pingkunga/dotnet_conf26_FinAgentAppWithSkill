@@ -13,6 +13,8 @@
     <!-- In-process host for the /agui bearer-auth tests (same approach as FinanceApp.McpServer.Tests). -->
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="System.IdentityModel.Tokens.Jwt" />
+    <!-- Real users (UserManager) behind /agui/whoami without Postgres. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" />
   </ItemGroup>
 
   <ItemGroup>
