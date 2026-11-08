@@ -299,6 +299,64 @@ public sealed class AgUiDraftTests
         Assert.DoesNotContain("hidden-arg", logged);
     }
 
+    private sealed class FixedReplyClient(params ChatResponseUpdate[] updates) : IChatClient
+    {
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            foreach (var update in updates)
+            {
+                await Task.Yield();
+                yield return update;
+            }
+        }
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    private static async Task<List<string>> LogReplyAsync(params ChatResponseUpdate[] reply)
+    {
+        var logger = new ListLogger();
+        using var client = new ModelInputLoggingChatClient(new FixedReplyClient(reply), logger);
+        await foreach (var _ in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")]))
+        {
+        }
+
+        return logger.Lines;
+    }
+
+    [Fact]
+    public async Task ModelOutputLogging_FlagsAToolCallWrittenAsText_WithoutLoggingItsContent()
+    {
+        var lines = await LogReplyAsync(new ChatResponseUpdate(ChatRole.Assistant,
+            "<tool_call> <function=run_skill_script> <parameter=skillName> secret-skill </parameter>"));
+
+        var logged = string.Join("\n", lines);
+        Assert.Contains("[LLM-OUT] calls=[] textChars=", logged);
+        Assert.Contains("plain text instead of a structured call", logged);
+        Assert.DoesNotContain("secret-skill", logged);
+        Assert.DoesNotContain("skillName", logged);
+    }
+
+    [Fact]
+    public async Task ModelOutputLogging_RecordsRealToolCallsByName_AndDoesNotWarn()
+    {
+        var lines = await LogReplyAsync(
+            new ChatResponseUpdate(ChatRole.Assistant, [new FunctionCallContent("c1", "load_skill", new Dictionary<string, object?> { ["skillName"] = "hidden" })]),
+            new ChatResponseUpdate(ChatRole.Assistant, "all good"));
+
+        var logged = string.Join("\n", lines);
+        Assert.Contains("[LLM-OUT] calls=[load_skill] textChars=8", logged);
+        Assert.DoesNotContain("plain text", logged);
+        Assert.DoesNotContain("hidden", logged);
+        Assert.DoesNotContain("all good", logged);
+    }
+
     private sealed class ListLogger : ILogger
     {
         public List<string> Lines { get; } = [];
