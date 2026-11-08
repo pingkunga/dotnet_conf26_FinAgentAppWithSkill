@@ -8,6 +8,7 @@ using FinanceApp.Core;
 using FinanceApp.Core.Abstractions;
 using FinanceApp.Core.Entities;
 using FinanceApp.Web.Services.AgUi;
+using FinanceApp.Web.Services.AgUi.Chat;
 using Microsoft.Agents.AI;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -45,6 +46,9 @@ public sealed class AgUiChatTests
         public ConcurrentQueue<string> Instructions { get; } = new();
         public ConcurrentQueue<int> UserTextCounts { get; } = new();
 
+        /// <summary>A model can only call tools it was offered: with none offered it answers in text.</summary>
+        public bool OnlyCallsOfferedTools { get; init; }
+
         public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
             IEnumerable<ChatMessage> messages, ChatOptions? options = null,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
@@ -57,7 +61,9 @@ public sealed class AgUiChatTests
             var text = lastUser < 0 ? "" : list[lastUser].Text ?? "";
             var results = list.Skip(Math.Max(0, lastUser) + 1).SelectMany(m => m.Contents).OfType<FunctionResultContent>().Count();
             await Task.Yield();
-            yield return step(results, text);
+            yield return OnlyCallsOfferedTools && (options?.Tools?.Count ?? 0) == 0
+                ? new ChatResponseUpdate(ChatRole.Assistant, "I did not do that.") { MessageId = "mt" + Guid.NewGuid().ToString("N")[..8], ResponseId = "rt" }
+                : step(results, text);
         }
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -535,6 +541,149 @@ public sealed class AgUiChatTests
         var key1 = RejectedCallGuard.KeyOf(((FunctionCallContent)first.Approval!.ToolCall).Name, ((FunctionCallContent)first.Approval!.ToolCall).Arguments);
         var key2 = RejectedCallGuard.KeyOf(((FunctionCallContent)afterReject.Approval!.ToolCall).Name, ((FunctionCallContent)afterReject.Approval!.ToolCall).Arguments);
         Assert.Equal(key1, key2);                       // the guard recognises the repeat by tool + arguments
+    }
+
+    [Fact]
+    public async Task Reject_ThenTheModelIsOfferedNoTools_SoTheLoopEndsInTextAndTheThreadStillWorks()
+    {
+        // Same stubborn model, but it can only call what it is offered. After a Reject it must get no tools at all.
+        var model = new TurnModel((c, t) =>
+            !t.StartsWith("write ", StringComparison.Ordinal) ? Text("ok")
+            : c == 0 ? Load("budgeting")
+            : RunScript("budgeting", "add_transaction", new() { ["amount"] = 12.5, ["categoryName"] = "Groceries", ["description"] = t[6..], ["occurredOn"] = null }))
+        { OnlyCallsOfferedTools = true };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var first = await a.SendAsync("write milk");
+        var afterReject = await a.RespondAsync(first.Approval!, approved: false);
+
+        Assert.True(afterReject.Ok, afterReject.Error);
+        Assert.Null(afterReject.Approval);                                   // no new card
+        Assert.Contains("did not do that", afterReject.Text);                // it answered in text instead
+        Assert.Empty(await host.RowsAsync());
+        Assert.Empty(model.OfferedTools.Last());                             // the call after the Reject had no tools
+        Assert.Contains(model.OfferedTools, tools => tools.Count > 0);       // earlier calls did
+
+        // The user can ask again: tools are back, and this time Approve writes the row.
+        var again = await a.SendAsync("write bread");
+        Assert.NotNull(again.Approval);
+        var approved = await a.RespondAsync(again.Approval!, approved: true);
+        Assert.True(approved.Ok, approved.Error);
+        Assert.Single(await host.RowsAsync());
+    }
+
+    [Fact]
+    public async Task ApprovingEveryCall_StopsAtTheToolLimit_ThenTheNextQuestionStartsFresh()
+    {
+        // A model that keeps calling a script (what qwen did with savings-calculator: months 168, 167, ...), and a user
+        // who keeps pressing Approve. The loop must end on its own, in text, and the next question works again.
+        var model = new TurnModel((c, t) =>
+            c == 0 ? Load("budgeting")
+            : RunScript("budgeting", "add_transaction", new() { ["amount"] = 1.0 + c, ["categoryName"] = "Groceries", ["description"] = t, ["occurredOn"] = null }))
+        { OnlyCallsOfferedTools = true };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var turn = await a.SendAsync("write loop");
+        var approvals = 0;
+        while (turn.Approval is not null && approvals < 50)
+        {
+            approvals++;
+            turn = await a.RespondAsync(turn.Approval, approved: true);
+        }
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.InRange(approvals, 1, ToolLimitChatClient.DefaultMaxToolResultsPerTurn);
+        Assert.Equal(approvals, (await host.RowsAsync()).Count);
+        Assert.Contains("did not do that", turn.Text);          // ended in text
+
+        var again = await a.SendAsync("write again");           // a new question: tools are back
+        Assert.NotNull(again.Approval);
+    }
+
+    [Fact]
+    public void ToolLimit_CountsOnlyToolResultsSinceTheUsersLastOwnMessage()
+    {
+        static ChatMessage Result(string id) => new(ChatRole.Tool, [new FunctionResultContent(id, "ok")]);
+        var messages = new List<ChatMessage>
+        {
+            new(ChatRole.User, "first"), Result("1"), Result("2"),
+            new(ChatRole.User, "second"), Result("3"),
+            new(ChatRole.User, [new ToolApprovalResponseContent("r", true, new FunctionCallContent("c", "t"))]),  // a resume, not a question
+            Result("4"),
+        };
+
+        Assert.Equal(2, ToolLimitChatClient.ToolResultsThisTurn(messages));
+        Assert.Equal(0, ToolLimitChatClient.ToolResultsThisTurn([new ChatMessage(ChatRole.User, "hi")]));
+        Assert.Equal(0, ToolLimitChatClient.ToolResultsThisTurn([]));
+    }
+
+    [Fact]
+    public async Task ToolLimit_OfferedNoToolsOnceTheLimitIsReached_ButNotBefore()
+    {
+        var seen = new List<ChatOptions?>();
+        var client = new ToolLimitChatClient(new OptionsProbe(seen), maxToolResultsPerTurn: 2);
+        var options = new ChatOptions { Tools = [AIFunctionFactory.Create(() => "x", "t")] };
+        static ChatMessage Result(string id) => new(ChatRole.Tool, [new FunctionResultContent(id, "ok")]);
+
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "q"), Result("1")], options);
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "q"), Result("1"), Result("2")], options);
+
+        Assert.Same(options, seen[0]);
+        Assert.Null(seen[1]!.Tools);
+        Assert.Single(options.Tools!);
+    }
+
+    [Theory]
+    [InlineData("Tool call invocation rejected.", true)]
+    [InlineData("The call was REJECTED by the user", true)]
+    [InlineData("Added 12.5 to Groceries", false)]
+    public void NoToolsAfterRejection_DetectsARejectedResultOnlyAtTheEnd(string result, bool expected)
+    {
+        var messages = new List<ChatMessage>
+        {
+            new(ChatRole.User, "hi"),
+            new(ChatRole.Tool, [new FunctionResultContent("c1", result)]),
+        };
+        Assert.Equal(expected, ToolLimitChatClient.EndsWithRejection(messages));
+
+        messages.Add(new ChatMessage(ChatRole.User, "try again"));
+        Assert.False(ToolLimitChatClient.EndsWithRejection(messages));
+    }
+
+    [Fact]
+    public async Task NoToolsAfterRejection_DoesNotChangeTheCallersOptions()
+    {
+        var seen = new List<ChatOptions?>();
+        var inner = new OptionsProbe(seen);
+        var client = new ToolLimitChatClient(inner);
+        var options = new ChatOptions { Tools = [AIFunctionFactory.Create(() => "x", "t")] };
+        var rejected = new List<ChatMessage> { new(ChatRole.Tool, [new FunctionResultContent("c1", "Tool call invocation rejected.")]) };
+
+        await client.GetResponseAsync(rejected, options);
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], options);
+
+        Assert.Null(seen[0]!.Tools);                  // after a rejection: no tools
+        Assert.Single(options.Tools!);                // the caller's options are untouched
+        Assert.Same(options, seen[1]);                // otherwise passed through as they are
+    }
+
+    private sealed class OptionsProbe(List<ChatOptions?> seen) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            seen.Add(options);
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok")));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
     }
 
     [Fact]

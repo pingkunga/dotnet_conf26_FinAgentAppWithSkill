@@ -23,7 +23,8 @@ public sealed class ChatAgentProvider(
     public const string Instructions =
         "You are a helpful personal finance assistant. You can manage the signed-in user's transactions and budgets with the budgeting skill "
         + "(add/list transactions, set or transfer budgets, check budget status, contribute to savings goals), convert currencies with the exchange-rates skill, "
-        + "and give savings-goal guidance with the savings-goals skill; use the savings-calculator skill for exact savings or debt-payoff projections. "
+        + "and give savings-goal guidance with the savings-goals skill; use the savings-calculator skill for exact savings or debt-payoff projections "
+        + "(to find how many months a plan needs, run its months-to-target script ONCE; never try month counts one by one). "
         + "You cannot see or change the user's receipts or monthly summaries here: if asked, say that is not available in this chat yet. "
         + "Recording or changing data may be held for the user's approval. If a tool result says the call was rejected, the user declined it: "
         + "do NOT call that tool again (with the same or changed arguments) in this turn; reply in one short sentence that it was not done and ask what they want to change. "
@@ -80,6 +81,11 @@ public sealed class ChatAgentProvider(
 
         // Today's date goes in on every call (the agent is shared and built once).
         model = new CurrentDateChatClient(model);
+
+        // After a Reject, or after too many tool calls for one question, the model may only answer in text
+        // (a small model otherwise loops on the same call and the user has to keep pressing Approve/Reject).
+        model = new ToolLimitChatClient(
+            model, configuration.GetValue("AgUi:MaxToolResultsPerTurn", ToolLimitChatClient.DefaultMaxToolResultsPerTurn));
 
         var approval = new ToolApprovalAgentOptions { AutoApprovalRules = [IsAutoApprovedAsync] };
         var logging = services.GetService<SkillCallLoggingOptions>() ?? new SkillCallLoggingOptions();
