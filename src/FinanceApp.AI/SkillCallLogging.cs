@@ -31,13 +31,20 @@ public sealed class SkillCallLoggingOptions
 public static class SkillCallLogging
 {
     public static AIAgent WithSkillCallLogging(this AIAgent agent, ILogger logger, Guid userId, SkillCallLoggingOptions options) =>
+        agent.WithSkillCallLogging(logger, () => userId.ToString(), options);
+
+    /// <summary>
+    /// For one agent shared by many users: the user shown in each log line is resolved per call (e.g. from the
+    /// current request), never fixed when the agent is built.
+    /// </summary>
+    public static AIAgent WithSkillCallLogging(this AIAgent agent, ILogger logger, Func<string> resolveUser, SkillCallLoggingOptions options) =>
         agent.AsBuilder()
-            .Use((innerAgent, context, next, cancellationToken) => LogCallAsync(logger, userId, options, context, next, cancellationToken))
+            .Use((innerAgent, context, next, cancellationToken) => LogCallAsync(logger, resolveUser, options, context, next, cancellationToken))
             .Build();
 
     private static async ValueTask<object?> LogCallAsync(
         ILogger logger,
-        Guid userId,
+        Func<string> resolveUser,
         SkillCallLoggingOptions options,
         FunctionInvocationContext context,
         Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>> next,
@@ -50,6 +57,7 @@ public static class SkillCallLogging
             : null;
         var args = options.IncludePayloads ? Truncate(Serialize(context.Arguments), options.MaxPayloadChars) : "(omitted)";
 
+        var userId = resolveUser();
         var stopwatch = Stopwatch.StartNew();
         try
         {
