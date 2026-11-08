@@ -4,7 +4,6 @@
 @implements IDisposable
 @using AGUI.Client
 @using FinanceApp.Web.Services.AgUi
-@using Markdig
 @using Microsoft.AspNetCore.Components.AI
 @using Microsoft.Extensions.AI
 @inject AgUiHttpClientFactory ClientFactory
@@ -50,20 +49,11 @@
                     <MudText Typo="Typo.caption">@Describe(b.ToolName, b.Arguments)</MudText>
                 </MudPaper>
             </BlockRenderer>
-            <BlockRenderer TBlock="RichContentBlock" Context="b">
-                <MudPaper Elevation="1" Class="pa-2 my-1">
-                    <div class="md">@((MarkupString)Markdig.Markdown.ToHtml(b.RawText ?? "", Pipeline))</div>
-                </MudPaper>
-            </BlockRenderer>
         </MessageListContent>
     </ChatPage>
 </div>
 
 @code {
-    // DisableHtml() is load-bearing: without it raw HTML in a model response is passed through unescaped.
-    private static readonly Markdig.MarkdownPipeline Pipeline =
-        new Markdig.MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build();
-
     private readonly RejectedCallGuard _guard = new();
     private readonly HashSet<string> _autoRejected = [];
     private NewMessagesOnlyChatClient _trim = default!;
@@ -90,7 +80,9 @@
         // The server keeps this conversation (per-user session store), so the client sends only the new messages.
         _trim = new NewMessagesOnlyChatClient(
             new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString())));
-        IChatClient client = _trim;
+        // Markdown in the model's text becomes structured rich text, which ChatPage renders itself (user messages on
+        // the right, assistant on the left, theme-aware tables/lists/code) - so this page has no text renderer of its own.
+        IChatClient client = new MarkdownRichTextChatClient(_trim);
         _guard.Clear();
         _autoRejected.Clear();
 
