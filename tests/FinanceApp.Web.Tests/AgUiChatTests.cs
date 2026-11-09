@@ -613,6 +613,33 @@ public sealed class AgUiChatTests
         Assert.Equal("$1,000.00", row.Limit);
     }
 
+    [Theory]
+    [InlineData("categoryName")]                    // the user named a category: a model tends to pass it along
+    [InlineData("periodMonth+categoryName")]
+    [InlineData("unknownThing")]
+    public async Task CheckBudgetStatus_WhenTheModelPassesACategoryOrAnUnknownArgument_StillReturnsTheBudget(string shape)
+    {
+        var args = new Dictionary<string, object?>();
+        if (shape.Contains("periodMonth")) { args["periodMonth"] = null; }
+        args[shape.Contains("categoryName") ? "categoryName" : "unknownThing"] = "groceries";
+
+        await using var host = new Host(new TurnModel((c, t) =>
+            t.StartsWith("budget", StringComparison.Ordinal)
+                ? c == 0 ? Load("budgeting") : c == 1 ? RunScript("budgeting", "check_budget_status", args) : Text("done")
+                : Text("ok")));
+        await host.SeedAsync();
+        await host.SeedBudgetAsync(UserA, SeedData.GroceriesCategoryId, 1000m);
+        using var a = host.Session(UserA, "tA");
+
+        var turn = await a.SendAsync("budget status Transport");
+
+        Assert.True(turn.Ok, turn.Error);
+        var result = turn.Updates.SelectMany(u => u.Contents).OfType<FunctionResultContent>().Last();
+        Assert.True(BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(result), out var rows),
+            $"args=[{string.Join(", ", args.Select(kv => $"{kv.Key}={kv.Value ?? "null"}"))}] result=[{result.Result}]");
+        Assert.Equal("Groceries", Assert.Single(rows).Category);   // a category name matches without regard to case
+    }
+
     [Fact]
     public async Task ApprovingEveryCall_StopsAtTheToolLimit_ThenTheNextQuestionStartsFresh()
     {

@@ -22,7 +22,7 @@ public sealed class ChatAgentProvider(
 
     public const string Instructions =
         "You are a helpful personal finance assistant. You can manage the signed-in user's transactions and budgets with the budgeting skill "
-        + "(add/list transactions, set or transfer budgets, check budget status, contribute to savings goals), convert currencies with the exchange-rates skill, "
+        + "(add/list transactions, set or transfer budgets, check budget status, contribute to savings goals; when the user asks about one budget category, pass its name as categoryName to check_budget_status), convert currencies with the exchange-rates skill, "
         + "and give savings-goal guidance with the savings-goals skill; use the savings-calculator skill for exact savings or debt-payoff projections "
         + "(to find how many months a plan needs, run its months-to-target script ONCE; never try month counts one by one). "
         + "You cannot see or change the user's receipts or monthly summaries here: if asked, say that is not available in this chat yet. "
