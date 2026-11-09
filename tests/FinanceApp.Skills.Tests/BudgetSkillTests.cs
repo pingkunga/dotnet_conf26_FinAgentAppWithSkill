@@ -171,6 +171,52 @@ public sealed class BudgetSkillTests
         Assert.Equal(expectOver, status.Contains("[OVER]"));
     }
 
+    [Theory]
+    [InlineData("Dining")]
+    [InlineData("dining")]
+    [InlineData("  DINING ")]
+    public async Task CheckBudgetStatus_WithACategory_ReturnsOnlyThatCategory(string asked)
+    {
+        var (skill, dbName, userId) = CreateSkill();
+        await using var _ = await OpenSeedDbAsync(dbName, userId);
+        await skill.SetBudgetAsync("Groceries", 1000m, "2026-08-01");
+        await skill.SetBudgetAsync("Dining", 200m, "2026-08-01");
+
+        var status = await skill.CheckBudgetStatusAsync("2026-08-01", asked);
+
+        Assert.Equal($"Dining: {CurrencyFormatter.Format(0m, "USD")} / {CurrencyFormatter.Format(200m, "USD")} (0%)", status);
+    }
+
+    [Fact]
+    public async Task CheckBudgetStatus_WithACategoryThatHasNoBudget_SaysSoInsteadOfListingTheOthers()
+    {
+        var (skill, dbName, userId) = CreateSkill();
+        await using var _ = await OpenSeedDbAsync(dbName, userId);
+        await skill.SetBudgetAsync("Groceries", 1000m, "2026-08-01");
+
+        var status = await skill.CheckBudgetStatusAsync("2026-08-01", "Dining");
+
+        Assert.Equal("No budget set for Dining in 2026-08.", status);
+        Assert.DoesNotContain("Groceries", status);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task CheckBudgetStatus_WithoutACategory_ListsEveryBudget(string? asked)
+    {
+        var (skill, dbName, userId) = CreateSkill();
+        await using var _ = await OpenSeedDbAsync(dbName, userId);
+        await skill.SetBudgetAsync("Groceries", 1000m, "2026-08-01");
+        await skill.SetBudgetAsync("Dining", 200m, "2026-08-01");
+
+        var status = await skill.CheckBudgetStatusAsync("2026-08-01", asked);
+
+        Assert.Contains("Groceries", status);
+        Assert.Contains("Dining", status);
+    }
+
     [Fact]
     public async Task TransferBudget_MovesLimitBetweenCategories_CreatingTheDestinationIfMissing()
     {

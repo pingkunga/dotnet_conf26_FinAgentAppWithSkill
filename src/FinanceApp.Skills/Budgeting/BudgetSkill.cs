@@ -376,7 +376,7 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Func<Guid> re
     }
 
     [AgentSkillScript("check_budget_status")]
-    public async Task<string> CheckBudgetStatusAsync(string? periodMonth = null)
+    public async Task<string> CheckBudgetStatusAsync(string? periodMonth = null, string? categoryName = null)
     {
         using var scope = scopeFactory.CreateScope();
         await using var db = CreateDbContext(scope.ServiceProvider);
@@ -387,6 +387,17 @@ public sealed class BudgetSkill(IServiceScopeFactory scopeFactory, Func<Guid> re
         if (statuses.Count == 0)
         {
             return $"No budgets set for {period:yyyy-MM}.";
+        }
+
+        // Optional: only one category (the user asked about it by name). Filters this user's own statuses, nothing more.
+        if (!string.IsNullOrWhiteSpace(categoryName))
+        {
+            var wanted = categoryName.Trim();
+            statuses = statuses.Where(s => string.Equals(s.CategoryName, wanted, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (statuses.Count == 0)
+            {
+                return $"No budget set for {wanted} in {period:yyyy-MM}.";
+            }
         }
 
         var currency = await GetPreferredCurrencyAsync(db);
