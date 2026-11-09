@@ -170,6 +170,15 @@ public sealed class AgUiChatTests
             await db.SaveChangesAsync();
         }
 
+        public async Task SeedBudgetAsync(Guid user, Guid categoryId, decimal limit)
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            var today = DateTime.Now;   // BudgetSkill uses the server's local date
+            db.Budgets.Add(new Budget { Id = Guid.NewGuid(), UserId = user, CategoryId = categoryId, PeriodMonth = new DateOnly(today.Year, today.Month, 1), LimitAmount = limit });
+            await db.SaveChangesAsync();
+        }
+
         public Session Session(Guid? user, string thread, bool trim = true) => new(this, user, thread, trim);
 
         public async ValueTask DisposeAsync() => await Factory.DisposeAsync();
@@ -572,6 +581,36 @@ public sealed class AgUiChatTests
         var approved = await a.RespondAsync(again.Approval!, approved: true);
         Assert.True(approved.Ok, approved.Error);
         Assert.Single(await host.RowsAsync());
+    }
+
+    [Fact]
+    public async Task CheckBudgetStatus_TheClientGetsAResultTheBudgetCardCanRead()
+    {
+        // What UIAgent receives for a real check_budget_status call is what the page's budget card has to parse.
+        await using var host = new Host(new TurnModel((c, t) =>
+            t.StartsWith("budget", StringComparison.Ordinal)
+                ? c == 0 ? Load("budgeting") : c == 1 ? RunScript("budgeting", "check_budget_status", new() { ["periodMonth"] = null }) : Text("done")
+                : Text("ok")));
+        await host.SeedAsync();
+        await host.SeedBudgetAsync(UserA, SeedData.GroceriesCategoryId, 1000m);
+        await host.SeedTransactionAsync(UserA, "milk");
+        using var a = host.Session(UserA, "tA");
+
+        var turn = await a.SendAsync("budget status");
+
+        Assert.True(turn.Ok, turn.Error);
+        var contents = turn.Updates.SelectMany(u => u.Contents).ToList();
+        var call = contents.OfType<FunctionCallContent>().Single(c => c.Name == AgentSkillsProvider.RunSkillScriptToolName);
+        var results = contents.OfType<FunctionResultContent>().ToList();
+        var result = results.Last();
+        var shape = $"call.Arguments type={call.Arguments?.GetType().Name}; result.Result type={result.Result?.GetType().Name}; raw=[{result.Result}]";
+
+        Assert.True(BudgetStatusParser.IsBudgetStatusCall(call.Arguments), shape);
+        Assert.True(BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(result), out var rows), shape);
+        var row = Assert.Single(rows);
+        Assert.Equal("Groceries", row.Category);
+        Assert.Equal("$5.00", row.Spent);
+        Assert.Equal("$1,000.00", row.Limit);
     }
 
     [Fact]
