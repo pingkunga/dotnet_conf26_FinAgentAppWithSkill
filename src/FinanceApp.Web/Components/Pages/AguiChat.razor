@@ -54,6 +54,16 @@
                         </MudChip>
                     }
                     <MudText Typo="Typo.caption">@Describe(approval.ToolName, approval.Arguments)</MudText>
+                    @if (_showToolDebug)
+                    {
+                        <MudText Typo="Typo.caption" Style="display:block;opacity:.7">
+                            [debug] block=@approval.GetType().Name status=@status hasResult=@approval.HasResult monthsToTargetCall=@MonthsToTargetParser.IsMonthsToTargetCall(approval.Arguments) resultType=@approval.Result?.GetType().Name
+                        </MudText>
+                    }
+                    @if (approval.HasResult && MonthsToTargetParser.TryRead(approval.Arguments, BudgetStatusParser.ResultText(approval.Result), out var approvedProjection))
+                    {
+                        @ProjectionCard(approvedProjection)
+                    }
                     @if (!skipped && status == ApprovalStatus.Pending)
                     {
                         <div class="mt-1">
@@ -72,6 +82,10 @@
                     @if (_showToolDebug)
                     {
                         <MudText Typo="Typo.caption" Style="display:block;opacity:.7">@DebugLine(b)</MudText>
+                    }
+                    @if (b.HasResult && MonthsToTargetParser.TryRead(b.Arguments, BudgetStatusParser.ResultText(b.Result), out var projection))
+                    {
+                        @ProjectionCard(projection)
                     }
                     @if (b.HasResult && BudgetStatusParser.IsBudgetStatusCall(b.Arguments)
                         && BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(b.Result), out var budgetRows))
@@ -118,6 +132,21 @@
         _showToolDebug = Configuration.GetValue("AgUi:LogModelInput", false);
         StartChat();
     }
+
+    // Balance month by month against the target, drawn from the months-to-target call's own arguments and only when it agrees
+    // with the numbers the script reported (see MonthsToTargetParser). Plain numbers: the script does not know the currency.
+    private RenderFragment ProjectionCard(MonthsToTargetChart chart) => @<div class="mt-2">
+        <MudText Typo="Typo.subtitle2" Class="mb-1">Savings projection</MudText>
+        <MudText Typo="Typo.body2">@chart.Months months to reach @chart.Target.ToString("N2") · balance then @chart.FinalBalance.ToString("N2")</MudText>
+        <MudChart T="double" ChartType="ChartType.Line" Width="100%" Height="240px"
+                  ChartSeries="@(new List<ChartSeries<double>>
+                  {
+                      new() { Name = "Balance", Data = chart.Balance.ToArray() },
+                      new() { Name = "Target", Data = chart.TargetLine.ToArray() },
+                  })"
+                  ChartLabels="@chart.Labels.ToArray()" />
+        <MudText Typo="Typo.caption">Horizontal axis: month</MudText>
+    </div>;
 
     private static string DebugLine(FunctionInvocationContentBlock b)
     {

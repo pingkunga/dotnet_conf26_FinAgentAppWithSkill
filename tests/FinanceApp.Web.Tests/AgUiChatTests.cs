@@ -613,6 +613,47 @@ public sealed class AgUiChatTests
         Assert.Equal("$1,000.00", row.Limit);
     }
 
+    [Fact]
+    public async Task MonthsToTarget_TheClientGetsACallAndResultTheSavingsCardCanDraw()
+    {
+        // Real python run of the skill's script (skipped where there is no interpreter, like the other script tests).
+        var python = FinanceApp.Skills.SubprocessScriptRunner.PythonCommand;
+        var extensions = OperatingSystem.IsWindows() ? new[] { ".exe", ".cmd", ".bat" } : new[] { "" };
+        var onPath = (Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Any(dir => extensions.Any(ext => File.Exists(Path.Combine(dir, python + ext))));
+        if (!onPath)
+        {
+            return;
+        }
+
+        await using var host = new Host(new TurnModel((c, t) =>
+            t.StartsWith("months", StringComparison.Ordinal)
+                ? c == 0 ? Load("savings-calculator")
+                : c == 1 ? Call(AgentSkillsProvider.RunSkillScriptToolName, new()
+                    {
+                        ["skillName"] = "savings-calculator",
+                        ["scriptName"] = "scripts/months-to-target.py",
+                        ["arguments"] = new[] { "0", "5000", "0", "840000" },
+                    })
+                : Text("done")
+                : Text("ok")));
+        await host.SeedAsync();   // user A auto-approves script runs, so no approval card is needed here
+        using var a = host.Session(UserA, "tA");
+
+        var turn = await a.SendAsync("months to 840000");
+
+        Assert.True(turn.Ok, turn.Error);
+        var contents = turn.Updates.SelectMany(u => u.Contents).ToList();
+        var call = contents.OfType<FunctionCallContent>().Single(c => c.Name == AgentSkillsProvider.RunSkillScriptToolName);
+        var result = contents.OfType<FunctionResultContent>().Last();
+        var shape = $"call.Arguments type={call.Arguments?.GetType().Name}; result.Result type={result.Result?.GetType().Name}; raw=[{result.Result}]";
+
+        Assert.True(MonthsToTargetParser.IsMonthsToTargetCall(call.Arguments), shape);
+        Assert.True(MonthsToTargetParser.TryRead(call.Arguments, BudgetStatusParser.ResultText(result), out var chart), shape);
+        Assert.Equal(168, chart.Months);
+    }
+
     [Theory]
     [InlineData("categoryName")]                    // the user named a category: a model tends to pass it along
     [InlineData("periodMonth+categoryName")]
