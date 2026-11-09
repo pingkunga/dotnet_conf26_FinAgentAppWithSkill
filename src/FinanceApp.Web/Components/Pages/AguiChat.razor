@@ -68,6 +68,28 @@
                         @b.ToolName · @(b.HasResult ? "done" : "running")
                     </MudChip>
                     <MudText Typo="Typo.caption">@Describe(b.ToolName, b.Arguments)</MudText>
+                    @if (b.HasResult && BudgetStatusParser.IsBudgetStatusCall(b.Arguments)
+                        && BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(b.Result), out var budgetRows))
+                    {
+                        <div class="mt-2">
+                            <MudText Typo="Typo.subtitle2" Class="mb-1">Budget status</MudText>
+                            @foreach (var row in budgetRows)
+                            {
+                                <div class="mb-2">
+                                    <div class="d-flex justify-space-between">
+                                        <MudText Typo="Typo.body2">@row.Category</MudText>
+                                        <MudText Typo="Typo.body2">
+                                            @row.Spent / @row.Limit · @row.Percent.ToString("0.##")%
+                                            @if (row.Level == BudgetLevel.Over) { <MudChip T="string" Size="Size.Small" Color="Color.Error">OVER</MudChip> }
+                                            else if (row.Level == BudgetLevel.Near) { <MudChip T="string" Size="Size.Small" Color="Color.Warning">NEAR</MudChip> }
+                                        </MudText>
+                                    </div>
+                                    <MudProgressLinear Value="@((double)Math.Clamp(row.Percent, 0m, 100m))" Min="0" Max="100" Rounded="true" Size="Size.Medium"
+                                                       Color="@(row.Level == BudgetLevel.Over ? Color.Error : row.Level == BudgetLevel.Near ? Color.Warning : Color.Success)" />
+                                </div>
+                            }
+                        </div>
+                    }
                 </MudPaper>
             </BlockRenderer>
         </MessageListContent>
