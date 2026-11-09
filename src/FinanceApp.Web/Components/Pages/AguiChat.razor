@@ -8,6 +8,7 @@
 @using Microsoft.Extensions.AI
 @inject AgUiHttpClientFactory ClientFactory
 @inject NavigationManager Nav
+@inject IConfiguration Configuration
 
 <PageTitle>AG-UI chat</PageTitle>
 
@@ -68,6 +69,10 @@
                         @b.ToolName · @(b.HasResult ? "done" : "running")
                     </MudChip>
                     <MudText Typo="Typo.caption">@Describe(b.ToolName, b.Arguments)</MudText>
+                    @if (_showToolDebug)
+                    {
+                        <MudText Typo="Typo.caption" Style="display:block;opacity:.7">@DebugLine(b)</MudText>
+                    }
                     @if (b.HasResult && BudgetStatusParser.IsBudgetStatusCall(b.Arguments)
                         && BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(b.Result), out var budgetRows))
                     {
@@ -104,7 +109,24 @@
     private HttpClient? _http;
     private string _thread = "";
 
-    protected override void OnInitialized() => StartChat();
+    // Dev diagnostics: with AgUi:LogModelInput on (the same switch that logs what the model sees) each tool chip also shows
+    // what the page received for it, so "why is there no card" can be answered from the screen.
+    private bool _showToolDebug;
+
+    protected override void OnInitialized()
+    {
+        _showToolDebug = Configuration.GetValue("AgUi:LogModelInput", false);
+        StartChat();
+    }
+
+    private static string DebugLine(FunctionInvocationContentBlock b)
+    {
+        var text = BudgetStatusParser.ResultText(b.Result);
+        var parsed = BudgetStatusParser.TryParse(text, out var rows);
+        var shown = text is null ? "(null)" : text.Length > 160 ? text[..160] + "..." : text;
+        return $"[debug] block={b.GetType().Name} hasResult={b.HasResult} budgetCall={BudgetStatusParser.IsBudgetStatusCall(b.Arguments)} "
+            + $"parsed={parsed} rows={rows.Count} argsType={b.Arguments?.GetType().Name} resultType={b.Result?.GetType().Name} text={shown.Replace("\n", "\\n")}";
+    }
 
     private void NewChat()
     {
