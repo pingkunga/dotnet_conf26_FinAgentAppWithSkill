@@ -189,6 +189,37 @@ public sealed class SubprocessScriptRunnerTests
         Assert.Contains("not reached", result);
     }
 
+    [Theory]
+    [InlineData("0", "5000", "0", "840000")]
+    [InlineData("1000", "300", "6", "20000")]
+    [InlineData("250.5", "99.99", "3.75", "12345.67")]
+    [InlineData("0", "100", "12", "1000000")]
+    [InlineData("50000", "0", "7", "100000")]            // growth alone, no contribution
+    public async Task SavingsProjection_AgreesWithTheRealMonthsToTargetScript(string current, string monthly, string rate, string target)
+    {
+        // The chart is drawn from SavingsProjection; the skill's own script is the authority. They must agree to the cent.
+        if (!IsOnPath(SubprocessScriptRunner.PythonCommand))
+        {
+            return;
+        }
+
+        var (skill, script) = await DiscoverScriptAsync(
+            Path.Combine(AppContext.BaseDirectory, "skills", "savings-calculator"), "scripts/months-to-target.py");
+        using var json = JsonDocument.Parse($"[\"{current}\", \"{monthly}\", \"{rate}\", \"{target}\"]");
+        var text = Assert.IsType<string>(await SubprocessScriptRunner.RunAsync(skill, script, json.RootElement, null, CancellationToken.None));
+
+        var series = FinanceApp.Core.Calculations.SavingsProjection.Series(
+            double.Parse(current, System.Globalization.CultureInfo.InvariantCulture),
+            double.Parse(monthly, System.Globalization.CultureInfo.InvariantCulture),
+            double.Parse(rate, System.Globalization.CultureInfo.InvariantCulture),
+            double.Parse(target, System.Globalization.CultureInfo.InvariantCulture))!;
+
+        var match = System.Text.RegularExpressions.Regex.Match(text, @": (\d+) \(balance then: (-?[\d.]+)\)");
+        Assert.True(match.Success, text);
+        Assert.Equal(int.Parse(match.Groups[1].Value), series.Count - 1);
+        Assert.Equal(double.Parse(match.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture), series[^1], 2);
+    }
+
     private static bool IsOnPath(string command)
     {
         var extensions = OperatingSystem.IsWindows() ? new[] { ".exe", ".cmd", ".bat" } : new[] { "" };
