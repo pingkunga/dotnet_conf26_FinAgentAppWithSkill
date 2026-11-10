@@ -1,0 +1,65 @@
+@using FinanceApp.Web.Services.AgUi
+@using Microsoft.AspNetCore.Components.AI
+
+@* The approval card: what is asked, and the decision. The page decides the Status (it remembers the click before the block
+   catches up, and skips repeats of a rejected call), so a second click is impossible; this component only draws it. *@
+<MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+    @if (Skipped)
+    {
+        <MudChip T="string" Size="Size.Small" Color="Color.Error" Icon="@Icons.Material.Filled.Block">
+            Rejected · skipped a repeat of a request you just rejected
+        </MudChip>
+    }
+    else if (Status == ApprovalStatus.Pending)
+    {
+        <MudText Typo="Typo.body2">Allow <code>@Label</code> to run?</MudText>
+    }
+    else if (Status == ApprovalStatus.Approved)
+    {
+        <MudChip T="string" Size="Size.Small" Color="Color.Success" Icon="@Icons.Material.Filled.Check">
+            Approved · <code>@Label</code>
+        </MudChip>
+    }
+    else
+    {
+        <MudChip T="string" Size="Size.Small" Color="Color.Error" Icon="@Icons.Material.Filled.Close">
+            Rejected · <code>@Label</code> was not run
+        </MudChip>
+    }
+    <MudText Typo="Typo.caption">@ToolLabel.Describe(Approval.Arguments)</MudText>
+    @if (ShowDebug)
+    {
+        <MudText Typo="Typo.caption" Style="display:block;opacity:.7">
+            [debug] block=@Approval.GetType().Name inner=@Approval.InnerBlock.GetType().Name status=@Status hasResult=@Approval.HasResult
+        </MudText>
+    }
+    @if (!Skipped && Status == ApprovalStatus.Pending)
+    {
+        <div class="mt-1">
+            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Success" OnClick="OnApprove">Approve</MudButton>
+            <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error" OnClick="OnReject">Reject</MudButton>
+        </div>
+    }
+</MudPaper>
+
+@code {
+    [Parameter, EditorRequired]
+    public FunctionApprovalBlock Approval { get; set; } = default!;
+
+    [Parameter]
+    public ApprovalStatus Status { get; set; }
+
+    [Parameter]
+    public bool Skipped { get; set; }
+
+    [Parameter]
+    public bool ShowDebug { get; set; }
+
+    [Parameter]
+    public EventCallback OnApprove { get; set; }
+
+    [Parameter]
+    public EventCallback OnReject { get; set; }
+
+    private string Label => ToolLabel.Of(Approval.ToolName, Approval.Arguments);
+}
