@@ -1,0 +1,18 @@
+@using FinanceApp.Web.Services.AgUi
+
+@* The one place that knows the kinds of card. A skill adapter makes a model of one of these kinds; adding a new kind of card =
+   a model record, a card component, and one case here. Nothing here knows about skills. *@
+@switch (Card)
+{
+    case ProgressModel progress:
+        <ProgressCard Model="progress" />
+        break;
+    case LineChartModel chart:
+        <LineChartCard Model="chart" />
+        break;
+}
+
+@code {
+    [Parameter]
+    public CardModel? Card { get; set; }
+}
