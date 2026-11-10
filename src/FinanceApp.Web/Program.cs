@@ -48,6 +48,7 @@ builder.Services.AddAuthentication(options =>
 
     // AG-UI authentication setup
     builder.Services.AddAgUiAuth();
+    builder.Services.AddSkillCards();
     builder.AddAgUiChatAgent();
 
     builder.Services.AddIdentityCore<ApplicationUser>(options =>
