@@ -54,3 +54,15 @@ h1:focus {
     --sc-ai-color-bubble-user-text: var(--mud-palette-text-primary);
     --sc-ai-color-bubble-assistant-text: var(--mud-palette-text-primary);
 }
+
+/* The package gives .sc-ai-chat-page the height of the whole window (100dvh), which pushed the input below the fold when the
+   chat sits under the app bar and a page heading. Fill the frame the page gives it instead, and make that frame fit the window:
+   100dvh minus the app bar, the container margins and the heading (about 15rem; adjust here if a page heading grows). */
+.sc-ai-chat-page {
+    height: 100%;
+}
+
+.ai-chat-frame {
+    height: calc(100dvh - 15rem);
+    min-height: 22rem;
+}
