@@ -1,0 +1,30 @@
+@using FinanceApp.Web.Services.AgUi
+@using Microsoft.AspNetCore.Components.AI
+
+@* The log line for one tool call (load_skill, read_skill_resource, run_skill_script, ...): what it is, whether it is done,
+   and the call's arguments. With ShowDebug on, also what the page received for it. *@
+<MudChip T="string" Size="Size.Small" Color="@(Block.HasResult ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.Build">
+    @ToolLabel.Of(Block.ToolName, Block.Arguments) · @(Block.HasResult ? "done" : "running")
+</MudChip>
+<MudText Typo="Typo.caption">@ToolLabel.Describe(Block.Arguments)</MudText>
+@if (ShowDebug)
+{
+    <MudText Typo="Typo.caption" Style="display:block;opacity:.7">@DebugLine()</MudText>
+}
+
+@code {
+    [Parameter, EditorRequired]
+    public FunctionInvocationContentBlock Block { get; set; } = default!;
+
+    [Parameter]
+    public bool ShowDebug { get; set; }
+
+    private string DebugLine()
+    {
+        var text = ToolResultText.Of(Block.Result);
+        var shown = text is null ? "(null)" : text.Length > 160 ? text[..160] + "..." : text;
+        var card = Block is SkillCardBlock skill ? (skill.Card is not null).ToString() : "-";
+        return $"[debug] block={Block.GetType().Name} hasResult={Block.HasResult} card={card} "
+            + $"argsType={Block.Arguments?.GetType().Name} resultType={Block.Result?.GetType().Name} text={shown.Replace("\n", "\\n")}";
+    }
+}
