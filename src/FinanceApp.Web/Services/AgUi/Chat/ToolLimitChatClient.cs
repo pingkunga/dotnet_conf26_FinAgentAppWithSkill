@@ -76,9 +76,7 @@ public sealed class ToolLimitChatClient(IChatClient inner, int maxToolResultsPer
         copy.Tools = null;
         copy.ToolMode = null;
         copy.AllowMultipleToolCalls = null;
-        copy.Instructions = (copy.Instructions is { Length: > 0 } text ? text + "
-
-" : "") + NoToolsNote;
+        copy.Instructions = (copy.Instructions is { Length: > 0 } text ? text + "" : "") + NoToolsNote;
         return (list, copy);
     }
 
