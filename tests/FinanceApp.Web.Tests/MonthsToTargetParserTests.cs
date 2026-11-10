@@ -92,7 +92,7 @@ public sealed class MonthsToTargetParserTests
 
         var element = JsonSerializer.SerializeToElement(Call(args));
 
-        Assert.True(MonthsToTargetParser.TryRead(element, BudgetStatusParser.ResultText(new FunctionResultContent("c", encoded)), out var chart));
+        Assert.True(MonthsToTargetParser.TryRead(element, ToolResultText.Of(new FunctionResultContent("c", encoded)), out var chart));
         Assert.Equal(55, chart.Months);
     }
 

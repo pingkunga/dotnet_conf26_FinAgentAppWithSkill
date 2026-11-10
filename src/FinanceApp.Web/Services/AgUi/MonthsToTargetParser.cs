@@ -84,56 +84,28 @@ public static class MonthsToTargetParser
     private static bool TryReadArguments(object? arguments, out double[] values)
     {
         values = [];
-        if (arguments is null)
+        if (!ScriptCall.TryRead(arguments, out var call) || !call.Is(SkillName, ScriptName) || call.Args.Count != 4)
         {
             return false;
         }
 
-        try
+        var parsed = new double[4];
+        for (var i = 0; i < 4; i++)
         {
-            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(arguments));
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || Text(root, "skillName") != SkillName
-                || Text(root, "scriptName") != ScriptName
-                || !root.TryGetProperty("arguments", out var list)
-                || list.ValueKind != JsonValueKind.Array
-                || list.GetArrayLength() != 4)
+            var item = call.Args[i];
+            var ok = item.ValueKind switch
+            {
+                JsonValueKind.String => double.TryParse(item.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed[i]),
+                JsonValueKind.Number => item.TryGetDouble(out parsed[i]),
+                _ => false,
+            };
+            if (!ok || !double.IsFinite(parsed[i]))
             {
                 return false;
             }
-
-            var parsed = new double[4];
-            var i = 0;
-            foreach (var item in list.EnumerateArray())
-            {
-                var ok = item.ValueKind switch
-                {
-                    JsonValueKind.String => double.TryParse(item.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed[i]),
-                    JsonValueKind.Number => item.TryGetDouble(out parsed[i]),
-                    _ => false,
-                };
-                if (!ok || !double.IsFinite(parsed[i]))
-                {
-                    return false;
-                }
-
-                i++;
-            }
-
-            values = parsed;
-            return true;
         }
-        catch (JsonException)
-        {
-            return false;
-        }
-        catch (NotSupportedException)
-        {
-            return false;
-        }
+
+        values = parsed;
+        return true;
     }
-
-    private static string? Text(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 }

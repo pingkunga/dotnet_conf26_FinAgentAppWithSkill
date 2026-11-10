@@ -77,39 +77,4 @@ public sealed class BudgetStatusParserTests
         Assert.False(BudgetStatusParser.IsBudgetStatusCall("budgeting"));
         Assert.False(BudgetStatusParser.IsBudgetStatusCall(new Dictionary<string, object?> { ["skillName"] = 5 }));
     }
-
-    [Fact]
-    public void ResultText_UnwrapsTheShapesAToolResultCanHave()
-    {
-        Assert.Equal("a", BudgetStatusParser.ResultText("a"));
-        Assert.Equal("a", BudgetStatusParser.ResultText(new FunctionResultContent("c", "a")));
-        Assert.Equal("a", BudgetStatusParser.ResultText(new FunctionResultContent("c", JsonSerializer.SerializeToElement("a"))));
-        Assert.Equal("a", BudgetStatusParser.ResultText(JsonSerializer.SerializeToElement("a")));
-        Assert.Null(BudgetStatusParser.ResultText(null));
-    }
-
-    [Fact]
-    public void ResultText_UndoesTheJsonEncodingTheAgUiProtocolAddsToAStringResult()
-    {
-        // What the client really receives for a string result: the quotes are part of the text, \n and ฿ are escapes.
-        var line1 = Line("Groceries", 120m, 400m, "USD", "30");
-        var line2 = Line("Dining", 1_800m, 2_000m, "THB", "90", " [NEAR]");
-        var encoded = JsonSerializer.Serialize(line1 + "\n" + line2, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Default });
-        Assert.StartsWith("\"", encoded);
-        Assert.Contains("\\n", encoded);
-
-        var text = BudgetStatusParser.ResultText(new FunctionResultContent("c", encoded));
-
-        Assert.Equal(line1 + "\n" + line2, text);
-        Assert.True(BudgetStatusParser.TryParse(text, out var rows));
-        Assert.Equal(2, rows.Count);
-        Assert.Equal("฿1,800.00", rows[1].Spent);
-    }
-
-    [Theory]
-    [InlineData("\"")]
-    [InlineData("\"unterminated")]
-    [InlineData("plain \"quoted\" text")]
-    public void ResultText_LeavesTextThatIsNotAJsonStringAlone(string text)
-        => Assert.Equal(text, BudgetStatusParser.ResultText(text));
 }

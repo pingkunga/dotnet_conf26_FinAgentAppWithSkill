@@ -1,7 +1,5 @@
 using System.Globalization;
-using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.Extensions.AI;
 
 namespace FinanceApp.Web.Services.AgUi;
 
@@ -64,65 +62,5 @@ public static class BudgetStatusParser
 
     /// <summary>True when the tool call is <c>run_skill_script</c> for budgeting/check_budget_status. Names are compared as text only.</summary>
     public static bool IsBudgetStatusCall(object? arguments)
-    {
-        if (arguments is null)
-        {
-            return false;
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(arguments));
-            return doc.RootElement.ValueKind == JsonValueKind.Object
-                && Text(doc.RootElement, "skillName") == "budgeting"
-                && Text(doc.RootElement, "scriptName") == "check_budget_status";
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-        catch (NotSupportedException)
-        {
-            return false;
-        }
-    }
-
-    private static string? Text(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
-    /// <summary>The text of a tool result, whether it arrives as a <see cref="FunctionResultContent"/>, a JSON string or a plain string.</summary>
-    public static string? ResultText(object? result)
-    {
-        var value = result is FunctionResultContent function ? function.Result : result;
-        var text = value switch
-        {
-            null => null,
-            string s => s,
-            JsonElement { ValueKind: JsonValueKind.String } json => json.GetString(),
-            _ => value.ToString(),
-        };
-
-        return UnwrapJsonString(text);
-    }
-
-    /// <summary>
-    /// A string result crosses the AG-UI protocol as JSON, so the client gets <c>"Groceries: $5.00 ..."</c> with the quotes
-    /// (and <c>\n</c> as two characters) around it. Undo that; anything that is not a JSON string is returned as it is.
-    /// </summary>
-    private static string? UnwrapJsonString(string? text)
-    {
-        if (text is not { Length: >= 2 } || text[0] != '"' || text[^1] != '"')
-        {
-            return text;
-        }
-
-        try
-        {
-            return JsonSerializer.Deserialize<string>(text) ?? text;
-        }
-        catch (JsonException)
-        {
-            return text;
-        }
-    }
+        => ScriptCall.TryRead(arguments, out var call) && call.Is("budgeting", "check_budget_status");
 }
