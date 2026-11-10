@@ -3,12 +3,14 @@
 @rendermode InteractiveServer
 @implements IDisposable
 @using AGUI.Client
+@using FinanceApp.Web.Components.AgUi
 @using FinanceApp.Web.Services.AgUi
 @using Microsoft.AspNetCore.Components.AI
 @using Microsoft.Extensions.AI
 @inject AgUiHttpClientFactory ClientFactory
 @inject NavigationManager Nav
 @inject IConfiguration Configuration
+@inject IEnumerable<ISkillCardAdapter> CardAdapters
 
 <PageTitle>AG-UI chat</PageTitle>
 
@@ -25,90 +27,23 @@
             <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
         </Header>
         <MessageListContent>
+            @* Three kinds of block, each drawn by one shared component. The decisions (what was clicked, repeats of a rejected call)
+               stay here because they belong to this circuit; the components only draw. *@
             <BlockRenderer TBlock="FunctionApprovalBlock" Context="approval">
-                @{
-                    var skipped = SkipRepeat(approval);
-                    var status = StatusOf(approval);
-                }
+                <ApprovalCard Approval="approval" Status="StatusOf(approval)" Skipped="SkipRepeat(approval)" ShowDebug="_showToolDebug"
+                              OnApprove="@(() => ApproveCall(approval))" OnReject="@(() => RejectCall(approval))" />
+            </BlockRenderer>
+            @* A skill call that has a card (any skill with an ISkillCardAdapter): chip + the card its adapter made. *@
+            <BlockRenderer TBlock="SkillCardBlock" Context="b">
                 <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
-                    @if (skipped)
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Error" Icon="@Icons.Material.Filled.Block">
-                            Rejected · skipped a repeat of a request you just rejected
-                        </MudChip>
-                    }
-                    else if (status == ApprovalStatus.Pending)
-                    {
-                        <MudText Typo="Typo.body2">Allow <code>@approval.ToolName</code> to run?</MudText>
-                    }
-                    else if (status == ApprovalStatus.Approved)
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Success" Icon="@Icons.Material.Filled.Check">
-                            Approved · <code>@approval.ToolName</code> @(approval.HasResult ? "done" : "running")
-                        </MudChip>
-                    }
-                    else
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Error" Icon="@Icons.Material.Filled.Close">
-                            Rejected · <code>@approval.ToolName</code> was not run
-                        </MudChip>
-                    }
-                    <MudText Typo="Typo.caption">@Describe(approval.ToolName, approval.Arguments)</MudText>
-                    @if (_showToolDebug)
-                    {
-                        <MudText Typo="Typo.caption" Style="display:block;opacity:.7">
-                            [debug] block=@approval.GetType().Name status=@status hasResult=@approval.HasResult monthsToTargetCall=@MonthsToTargetParser.IsMonthsToTargetCall(approval.Arguments) resultType=@approval.Result?.GetType().Name
-                        </MudText>
-                    }
-                    @if (approval.HasResult && MonthsToTargetParser.TryRead(approval.Arguments, BudgetStatusParser.ResultText(approval.Result), out var approvedProjection))
-                    {
-                        @ProjectionCard(approvedProjection)
-                    }
-                    @if (!skipped && status == ApprovalStatus.Pending)
-                    {
-                        <div class="mt-1">
-                            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Success" OnClick="() => ApproveCall(approval)">Approve</MudButton>
-                            <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error" OnClick="() => RejectCall(approval)">Reject</MudButton>
-                        </div>
-                    }
+                    <ToolChip Block="b" ShowDebug="_showToolDebug" />
+                    <SkillCardView Card="b.Card" />
                 </MudPaper>
             </BlockRenderer>
-            <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b">
+            @* Every other tool call (load_skill, read_skill_resource, scripts without a card): the plain chip. *@
+            <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b" When="@(x => x is not SkillCardBlock)">
                 <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
-                    <MudChip T="string" Size="Size.Small" Color="@(b.HasResult ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.Build">
-                        @b.ToolName · @(b.HasResult ? "done" : "running")
-                    </MudChip>
-                    <MudText Typo="Typo.caption">@Describe(b.ToolName, b.Arguments)</MudText>
-                    @if (_showToolDebug)
-                    {
-                        <MudText Typo="Typo.caption" Style="display:block;opacity:.7">@DebugLine(b)</MudText>
-                    }
-                    @if (b.HasResult && MonthsToTargetParser.TryRead(b.Arguments, BudgetStatusParser.ResultText(b.Result), out var projection))
-                    {
-                        @ProjectionCard(projection)
-                    }
-                    @if (b.HasResult && BudgetStatusParser.IsBudgetStatusCall(b.Arguments)
-                        && BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(b.Result), out var budgetRows))
-                    {
-                        <div class="mt-2">
-                            <MudText Typo="Typo.subtitle2" Class="mb-1">Budget status</MudText>
-                            @foreach (var row in budgetRows)
-                            {
-                                <div class="mb-2">
-                                    <div class="d-flex justify-space-between">
-                                        <MudText Typo="Typo.body2">@row.Category</MudText>
-                                        <MudText Typo="Typo.body2">
-                                            @row.Spent / @row.Limit · @row.Percent.ToString("0.##")%
-                                            @if (row.Level == BudgetLevel.Over) { <MudChip T="string" Size="Size.Small" Color="Color.Error">OVER</MudChip> }
-                                            else if (row.Level == BudgetLevel.Near) { <MudChip T="string" Size="Size.Small" Color="Color.Warning">NEAR</MudChip> }
-                                        </MudText>
-                                    </div>
-                                    <MudProgressLinear Value="@((double)Math.Clamp(row.Percent, 0m, 100m))" Min="0" Max="100" Rounded="true" Size="Size.Medium"
-                                                       Color="@(row.Level == BudgetLevel.Over ? Color.Error : row.Level == BudgetLevel.Near ? Color.Warning : Color.Success)" />
-                                </div>
-                            }
-                        </div>
-                    }
+                    <ToolChip Block="b" ShowDebug="_showToolDebug" />
                 </MudPaper>
             </BlockRenderer>
         </MessageListContent>
@@ -122,6 +57,7 @@
     private UIAgent _agent = default!;
     private HttpClient? _http;
     private string _thread = "";
+    private IReadOnlyList<ISkillCardAdapter> _cardAdapters = [];
 
     // Dev diagnostics: with AgUi:LogModelInput on (the same switch that logs what the model sees) each tool chip also shows
     // what the page received for it, so "why is there no card" can be answered from the screen.
@@ -130,31 +66,8 @@
     protected override void OnInitialized()
     {
         _showToolDebug = Configuration.GetValue("AgUi:LogModelInput", false);
+        _cardAdapters = [.. CardAdapters];
         StartChat();
-    }
-
-    // Balance month by month against the target, drawn from the months-to-target call's own arguments and only when it agrees
-    // with the numbers the script reported (see MonthsToTargetParser). Plain numbers: the script does not know the currency.
-    private RenderFragment ProjectionCard(MonthsToTargetChart chart) => @<div class="mt-2">
-        <MudText Typo="Typo.subtitle2" Class="mb-1">Savings projection</MudText>
-        <MudText Typo="Typo.body2">@chart.Months months to reach @chart.Target.ToString("N2") · balance then @chart.FinalBalance.ToString("N2")</MudText>
-        <MudChart T="double" ChartType="ChartType.Line" Width="100%" Height="240px"
-                  ChartSeries="@(new List<ChartSeries<double>>
-                  {
-                      new() { Name = "Balance", Data = chart.Balance.ToArray() },
-                      new() { Name = "Target", Data = chart.TargetLine.ToArray() },
-                  })"
-                  ChartLabels="@chart.Labels.ToArray()" />
-        <MudText Typo="Typo.caption">Horizontal axis: month</MudText>
-    </div>;
-
-    private static string DebugLine(FunctionInvocationContentBlock b)
-    {
-        var text = BudgetStatusParser.ResultText(b.Result);
-        var parsed = BudgetStatusParser.TryParse(text, out var rows);
-        var shown = text is null ? "(null)" : text.Length > 160 ? text[..160] + "..." : text;
-        return $"[debug] block={b.GetType().Name} hasResult={b.HasResult} budgetCall={BudgetStatusParser.IsBudgetStatusCall(b.Arguments)} "
-            + $"parsed={parsed} rows={rows.Count} argsType={b.Arguments?.GetType().Name} resultType={b.Result?.GetType().Name} text={shown.Replace("\n", "\\n")}";
     }
 
     private void NewChat()
@@ -181,7 +94,12 @@
         _autoRejected.Clear();
         _decided.Clear();
 
-        _agent = new UIAgent(client, new ChatOptions { ConversationId = thread });
+        // The skill calls that have a card (one ISkillCardAdapter per skill, registered in DI) become SkillCardBlocks.
+        _agent = new UIAgent(client, options =>
+        {
+            options.ChatOptions = new ChatOptions { ConversationId = thread };
+            options.AddBlockHandler(new SkillCardHandler(_cardAdapters));
+        });
     }
 
     // What the user chose on each card, set the moment they click so the buttons go away at once (the block's own Status
@@ -236,13 +154,6 @@
         }
 
         return true;
-    }
-
-    // Skill name and script/resource name come from the model's tool call; they are shown as text only (never trusted).
-    private static string Describe(string? tool, object? arguments)
-    {
-        var text = arguments is null ? "" : System.Text.Json.JsonSerializer.Serialize(arguments);
-        return text.Length > 300 ? text[..300] + "..." : text;
     }
 
     private void TearDown()
