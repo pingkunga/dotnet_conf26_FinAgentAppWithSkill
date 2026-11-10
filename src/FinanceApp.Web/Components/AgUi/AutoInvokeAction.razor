@@ -1,0 +1,21 @@
+@using Microsoft.AspNetCore.Components.AI
+
+@* A frontend tool the model asked for (UIActionBlock, from UIAgentOptions.RegisterUIAction). It runs HERE, in this circuit, as
+   soon as the block is drawn, and the result goes back to the agent. InvokeAsync() runs the function once however often it is
+   called, so a re-render is safe. Only register functions whose arguments are safe to run unattended (they come from the model). *@
+<MudChip T="string" Size="Size.Small" Color="@(Action.IsComplete ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.TouchApp">
+    @Action.ToolName · @(Action.IsComplete ? "done" : "running")
+</MudChip>
+
+@code {
+    [Parameter, EditorRequired]
+    public UIActionBlock Action { get; set; } = default!;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!Action.IsComplete)
+        {
+            await Action.InvokeAsync();
+        }
+    }
+}
