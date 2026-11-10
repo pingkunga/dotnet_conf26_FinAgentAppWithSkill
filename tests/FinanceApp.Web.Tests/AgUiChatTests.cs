@@ -356,6 +356,32 @@ public sealed class AgUiChatTests
     }
 
     [Fact]
+    public async Task Write_AfterApproval_TheClientGetsTheCallAgainTogetherWithItsResult()
+    {
+        // What a card on the page can rely on: where the result of an approved call shows up (the same call id, in the resumed stream).
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+
+        var first = await a.SendAsync("write milk");
+        var requested = Assert.IsAssignableFrom<FunctionCallContent>(first.Approval!.ToolCall);
+        var second = await a.RespondAsync(first.Approval!, approved: true);
+
+        var contents = second.Updates.SelectMany(u => u.Contents).ToList();
+        var shape = string.Join(" | ", contents.Select(c => c switch
+        {
+            FunctionCallContent f => $"call {f.CallId}/{f.Name}",
+            FunctionResultContent r => $"result {r.CallId}",
+            TextContent => "text",
+            _ => c.GetType().Name,
+        }));
+
+        Assert.True(second.Ok, second.Error);
+        Assert.True(contents.OfType<FunctionResultContent>().Any(r => r.CallId == requested.CallId), $"requested call id {requested.CallId}; resumed stream: {shape}");
+        Assert.True(contents.OfType<FunctionCallContent>().Any(f => f.CallId == requested.CallId), $"requested call id {requested.CallId}; resumed stream: {shape}");
+    }
+
+    [Fact]
     public async Task Write_Rejected_WritesNothing_AndTheThreadStillWorks()
     {
         var model = new TurnModel((c, t) => WriteScript(c, t));
@@ -606,7 +632,7 @@ public sealed class AgUiChatTests
         var shape = $"call.Arguments type={call.Arguments?.GetType().Name}; result.Result type={result.Result?.GetType().Name}; raw=[{result.Result}]";
 
         Assert.True(BudgetStatusParser.IsBudgetStatusCall(call.Arguments), shape);
-        Assert.True(BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(result), out var rows), shape);
+        Assert.True(BudgetStatusParser.TryParse(ToolResultText.Of(result), out var rows), shape);
         var row = Assert.Single(rows);
         Assert.Equal("Groceries", row.Category);
         Assert.Equal("$5.00", row.Spent);
@@ -650,7 +676,7 @@ public sealed class AgUiChatTests
         var shape = $"call.Arguments type={call.Arguments?.GetType().Name}; result.Result type={result.Result?.GetType().Name}; raw=[{result.Result}]";
 
         Assert.True(MonthsToTargetParser.IsMonthsToTargetCall(call.Arguments), shape);
-        Assert.True(MonthsToTargetParser.TryRead(call.Arguments, BudgetStatusParser.ResultText(result), out var chart), shape);
+        Assert.True(MonthsToTargetParser.TryRead(call.Arguments, ToolResultText.Of(result), out var chart), shape);
         Assert.Equal(168, chart.Months);
     }
 
@@ -676,7 +702,7 @@ public sealed class AgUiChatTests
 
         Assert.True(turn.Ok, turn.Error);
         var result = turn.Updates.SelectMany(u => u.Contents).OfType<FunctionResultContent>().Last();
-        Assert.True(BudgetStatusParser.TryParse(BudgetStatusParser.ResultText(result), out var rows),
+        Assert.True(BudgetStatusParser.TryParse(ToolResultText.Of(result), out var rows),
             $"args=[{string.Join(", ", args.Select(kv => $"{kv.Key}={kv.Value ?? "null"}"))}] result=[{result.Result}]");
         Assert.Equal("Groceries", Assert.Single(rows).Category);   // a category name matches without regard to case
     }
@@ -776,6 +802,25 @@ public sealed class AgUiChatTests
         Assert.Null(seen[0]!.Tools);                  // after a rejection: no tools
         Assert.Single(options.Tools!);                // the caller's options are untouched
         Assert.Same(options, seen[1]);                // otherwise passed through as they are
+    }
+
+    [Fact]
+    public async Task NoTools_TheModelIsTold_AndTheCallersInstructionsAreKept()
+    {
+        var seen = new List<ChatOptions?>();
+        var client = new ToolLimitChatClient(new OptionsProbe(seen));
+        var options = new ChatOptions { Instructions = "Be brief.", Tools = [AIFunctionFactory.Create(() => "x", "t")] };
+        var rejected = new List<ChatMessage> { new(ChatRole.Tool, [new FunctionResultContent("c1", "Tool call invocation rejected.")]) };
+
+        await client.GetResponseAsync(rejected, options);
+        await client.GetResponseAsync(rejected, new ChatOptions { Tools = options.Tools });     // no instructions of its own
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], options);
+
+        Assert.StartsWith("Be brief.", seen[0]!.Instructions);
+        Assert.EndsWith(ToolLimitChatClient.NoToolsNote, seen[0]!.Instructions);
+        Assert.Equal(ToolLimitChatClient.NoToolsNote, seen[1]!.Instructions);
+        Assert.Equal("Be brief.", options.Instructions);                       // the caller's options are untouched
+        Assert.DoesNotContain(ToolLimitChatClient.NoToolsNote, seen[2]!.Instructions);   // tools offered: no note
     }
 
     private sealed class OptionsProbe(List<ChatOptions?> seen) : IChatClient

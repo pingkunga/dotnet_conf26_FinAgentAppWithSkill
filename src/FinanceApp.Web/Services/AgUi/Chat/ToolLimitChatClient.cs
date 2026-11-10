@@ -21,6 +21,14 @@ public sealed class ToolLimitChatClient(IChatClient inner, int maxToolResultsPer
     /// <summary>Enough for load_skill, a reference read and a few script runs in one question.</summary>
     public const int DefaultMaxToolResultsPerTurn = 8;
 
+    /// <summary>
+    /// Added to the instructions of a call that has no tools. Without it a small model still wants the tool and writes the call
+    /// out as text (a real run showed a literal "&lt;tool_call&gt;&lt;function=run_skill_script&gt;..." in the chat after a Reject).
+    /// </summary>
+    public const string NoToolsNote =
+        "You have no tools for this reply. Answer in plain sentences only; never write a tool call, function tags or XML. "
+        + "If the user rejected an action, say it was not done and ask what they would like instead.";
+
     /// <summary>True when the last message is a tool result that reports a rejected call.</summary>
     public static bool EndsWithRejection(IReadOnlyList<ChatMessage> messages)
     {
@@ -68,6 +76,9 @@ public sealed class ToolLimitChatClient(IChatClient inner, int maxToolResultsPer
         copy.Tools = null;
         copy.ToolMode = null;
         copy.AllowMultipleToolCalls = null;
+        copy.Instructions = (copy.Instructions is { Length: > 0 } text ? text + "
+
+" : "") + NoToolsNote;
         return (list, copy);
     }
 
