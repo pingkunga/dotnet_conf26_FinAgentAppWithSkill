@@ -7,6 +7,8 @@ using System.Text;
 using System.Text.Json;
 using FinanceApp.Web.Services.AgUi;
 using FinanceApp.Web.Services.AgUi.Draft;
+using AGUI.Client;
+using Microsoft.AspNetCore.Components.AI;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -50,7 +52,7 @@ public sealed class AgUiDraftTests
         public void Dispose() { }
     }
 
-    private static WebApplicationFactory<Program> CreateFactory(RecordingChatClient model, bool logModelInput = false)
+    private static WebApplicationFactory<Program> CreateFactory(IChatClient model, bool logModelInput = false)
         => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Testing");
@@ -364,6 +366,123 @@ public sealed class AgUiDraftTests
         Assert.DoesNotContain("plain text", logged);
         Assert.DoesNotContain("hidden", logged);
         Assert.DoesNotContain("all good", logged);
+    }
+
+    // ---- frontend tool the way the Blazor AI docs show it (RegisterUIAction -> UIActionBlock), through the real endpoint
+
+    /// <summary>The server-side model: first request it asks for set_filter, afterwards it answers in text. Records what it was sent.</summary>
+    private sealed class FilterThenTextModel : IChatClient
+    {
+        public ConcurrentQueue<ModelCall> Calls { get; } = new();
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Calls.Enqueue(new ModelCall(messages.ToList(), options));
+            await Task.Yield();
+            var first = Calls.Count == 1;
+            AIContent content = first
+                ? new FunctionCallContent("call-ui-1", DraftTools.SetFilterName, new Dictionary<string, object?> { ["category"] = "Transport" })
+                : new TextContent("Showing Transport.");
+            yield return new ChatResponseUpdate(ChatRole.Assistant, [content]) { MessageId = "m-" + Calls.Count, ResponseId = "r" + Calls.Count };
+        }
+
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    private sealed class CaptureBodies : DelegatingHandler
+    {
+        public ConcurrentQueue<string> Bodies { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Content is not null)
+            {
+                Bodies.Enqueue(await request.Content.ReadAsStringAsync(cancellationToken));
+            }
+
+            return await base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task UiAction_SetFilter_RoundTripsThroughTheDraftEndpoint_AndShowsWhatTheClientSendsAsItsSchema()
+    {
+        var model = new FilterThenTextModel();
+        var capture = new CaptureBodies();
+        await using var factory = CreateFactory(model);
+        using var http = factory.CreateDefaultClient(capture);
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(UserA));
+        IChatClient chat = new AGUIChatClient(new AGUIChatClientOptions(http, "/agui/draft"));
+
+        var ran = new List<string>();
+        var setFilter = AIFunctionFactory.Create(
+            (TxCategory category) => { ran.Add(category.ToString()); return "filter set to " + category; },
+            DraftTools.SetFilterName, "Show only one category in the Transactions table.");
+        using var agent = new UIAgent(chat, o =>
+        {
+            o.ChatOptions = new ChatOptions { ConversationId = "t-ui" };
+            o.RegisterUIAction(setFilter);
+        });
+        using var context = new AgentContext(agent);
+
+        // The turn waits for the page to run the action, so it is not awaited before InvokeAsync().
+        var sending = context.SendMessageAsync("show my transport spending", CancellationToken.None);
+        UIActionBlock? action = null;
+        for (var i = 0; i < 200 && action is null; i++)
+        {
+            action = context.Turns.SelectMany(t => t.ResponseBlocks).OfType<UIActionBlock>().FirstOrDefault();
+            await Task.Delay(25);
+        }
+
+        Assert.NotNull(action);
+        Assert.Equal(DraftTools.SetFilterName, action.ToolName);
+        await action.InvokeAsync(CancellationToken.None);
+        Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(TimeSpan.FromSeconds(10))));
+
+        Assert.Equal(["Transport"], ran);                                    // ran once, in the client, with the model's argument
+        Assert.True(action.IsComplete);
+
+        var calls = model.Calls.ToList();
+        Assert.Equal(2, calls.Count);                                        // the request, then the follow-up with the result
+        var result = calls[1].Messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Single();
+        Assert.Equal("call-ui-1", result.CallId);
+        Assert.Contains("filter set to Transport", result.Result?.ToString());
+
+        // What the client put in each request's "tools": the facts that decide whether the server still has to declare the schema.
+        var bodies = capture.Bodies.ToList();
+        var shape = string.Join("\n", bodies.Select((b, i) => $"request {i + 1}: tools={ToolsJson(b)}"));
+        Assert.True(bodies.Count >= 2, shape);
+        foreach (var body in bodies)
+        {
+            Assert.Contains(DraftTools.SetFilterName, ToolsJson(body), StringComparison.Ordinal);
+        }
+
+        // The client sends the full schema (with the enum) on BOTH requests.
+        foreach (var body in bodies)
+        {
+            Assert.Contains("\"enum\"", ToolsJson(body), StringComparison.Ordinal);
+        }
+
+        // Measured, not assumed: on the follow-up request the model is also offered an EMPTY copy of set_filter
+        // ({"type":"object","properties":{}}) next to the full one, and the server-side declaration is what keeps the enum visible.
+        // So on every request at least one set_filter the model sees carries the category enum.
+        foreach (var call in calls)
+        {
+            Assert.Contains(call.Options!.Tools!, t => t.Name == DraftTools.SetFilterName
+                && t is AIFunctionDeclaration d && d.JsonSchema.GetRawText().Contains("\"Transport\"", StringComparison.Ordinal));
+        }
+    }
+
+    private static string ToolsJson(string body)
+    {
+        using var doc = JsonDocument.Parse(body);
+        return doc.RootElement.TryGetProperty("tools", out var tools) ? tools.GetRawText() : "(none)";
     }
 
     private sealed class ListLogger : ILogger
