@@ -1,0 +1,16 @@
+@using FinanceApp.Web.Services.AgUi
+<div class="mt-2">
+    <MudText Typo="Typo.subtitle2" Class="mb-1">@Model.Title</MudText>
+    <MudText Typo="Typo.body2">@Model.Summary</MudText>
+    <MudChart T="double" ChartType="ChartType.Line" Width="100%" Height="240px"
+              ChartSeries="@Series" ChartLabels="@Model.Labels.ToArray()" />
+    <MudText Typo="Typo.caption">@Model.XAxisCaption</MudText>
+</div>
+
+@code {
+    [Parameter, EditorRequired]
+    public LineChartModel Model { get; set; } = default!;
+
+    private List<ChartSeries<double>> Series
+        => Model.Series.Select(s => new ChartSeries<double> { Name = s.Name, Data = s.Values.ToArray() }).ToList();
+}
