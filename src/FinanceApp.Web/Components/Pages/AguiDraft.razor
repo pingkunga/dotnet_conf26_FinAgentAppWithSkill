@@ -4,6 +4,7 @@
 @implements IDisposable
 @using System.Text.Json
 @using AGUI.Client
+@using FinanceApp.Web.Components.AgUi
 @using FinanceApp.Web.Services.AgUi
 @using FinanceApp.Web.Services.AgUi.Draft
 @using Markdig
@@ -60,6 +61,10 @@
                     <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
                 </Header>
                 <MessageListContent>
+                    @* set_filter / clear_filter: UI actions (RegisterUIAction in StartChat); each runs here as soon as it is drawn. *@
+                    <BlockRenderer TBlock="UIActionBlock" Context="action">
+                        <AutoInvokeAction Action="action" />
+                    </BlockRenderer>
                     <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b">
                         <MudChip T="string" Size="Size.Small" Color="@(b.HasResult ? Color.Success : Color.Info)" Icon="@Icons.Material.Filled.Build">
                             @b.ToolName · @(b.HasResult ? "done" : "running")
@@ -135,8 +140,9 @@
         _http = ClientFactory.CreateClient(baseAddress);
         IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/draft").ToString()));
 
-        // Frontend tools run HERE (in the circuit). Their arguments are untrusted model output; the enum keeps the
-        // schema strict, and these tools only change what this page shows.
+        // Frontend tools run HERE (in the circuit), registered as UI actions: the model's call becomes a UIActionBlock that
+        // AutoInvokeAction runs, and the result goes back to the agent. Their arguments are untrusted model output; the enum
+        // keeps the schema strict, and these tools only change what this page shows.
         var setFilter = AIFunctionFactory.Create(
             (TxCategory category) =>
             {
@@ -159,7 +165,6 @@
             o.ChatOptions = new ChatOptions
             {
                 ConversationId = thread,
-                Tools = [setFilter, clearFilter],
                 // UIAgent<T> does NOT send its state by itself: without this the server never sees the user's edits.
                 RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
                 {
@@ -167,6 +172,8 @@
                     State = JsonSerializer.SerializeToElement(_agent.State.Value, Web),
                 },
             };
+            o.RegisterUIAction(setFilter);
+            o.RegisterUIAction(clearFilter);
             o.StateMapper = c =>
             {
                 if (c.Update.RawRepresentation is AGUI.Abstractions.StateSnapshotEvent snap
