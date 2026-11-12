@@ -10,6 +10,7 @@ using FinanceApp.Core.Entities;
 using FinanceApp.Web.Services.AgUi;
 using FinanceApp.Web.Services.AgUi.Chat;
 using Microsoft.Agents.AI;
+using Microsoft.AspNetCore.Components.AI;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -196,17 +197,36 @@ public sealed class AgUiChatTests
     private sealed class Session : IDisposable
     {
         private readonly HttpClient _http;
-        private readonly IChatClient _client;
+        private readonly IChatClient _raw;
+        private readonly bool _trim;
+        private IChatClient? _client;
         private readonly string _thread;
         public List<ChatMessage> History { get; } = [];
+
+        /// <summary>Tools the page declares to the server (what a frontend tool is on the wire). None by default.</summary>
+        public IList<AITool>? ClientTools { get; set; }
+
+        /// <summary>Put <see cref="HiddenApprovalChatClient"/> over the AG-UI client (what /agui-chat-advance does). Set before the first call.</summary>
+        public bool RecoverHiddenApprovals { get; set; }
 
         public Session(Host host, Guid? user, string thread, bool trim)
         {
             _http = host.Factory.CreateClient();
             if (user is { } u) { _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(u)); }
-            IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, "/agui/chat"));
-            _client = trim ? new NewMessagesOnlyChatClient(client) : client;
+            _raw = new AGUIChatClient(new AGUIChatClientOptions(_http, "/agui/chat"));
+            _trim = trim;
             _thread = thread;
+        }
+
+        private IChatClient Client()
+        {
+            if (_client is null)
+            {
+                IChatClient c = RecoverHiddenApprovals ? new HiddenApprovalChatClient(_raw) : _raw;
+                _client = _trim ? new NewMessagesOnlyChatClient(c) : c;
+            }
+
+            return _client;
         }
 
         public record Turn(List<ChatResponseUpdate> Updates, string? Error)
@@ -231,7 +251,7 @@ public sealed class AgUiChatTests
             string? error = null;
             try
             {
-                await foreach (var u in _client.GetStreamingResponseAsync(History, new ChatOptions { ConversationId = _thread }))
+                await foreach (var u in Client().GetStreamingResponseAsync(History, new ChatOptions { ConversationId = _thread, Tools = ClientTools }))
                 {
                     updates.Add(u);
                     var err = u.Contents.OfType<ErrorContent>().FirstOrDefault();
@@ -379,6 +399,283 @@ public sealed class AgUiChatTests
         Assert.True(second.Ok, second.Error);
         Assert.True(contents.OfType<FunctionResultContent>().Any(r => r.CallId == requested.CallId), $"requested call id {requested.CallId}; resumed stream: {shape}");
         Assert.True(contents.OfType<FunctionCallContent>().Any(f => f.CallId == requested.CallId), $"requested call id {requested.CallId}; resumed stream: {shape}");
+    }
+
+    // ---------------- /agui-chat-advance: a page-declared tool must not silence the approval card ----------------
+
+    private static IList<AITool> PageTools() => [AIFunctionFactory.Create((string category) => "ok", "set_filter", "Show one category.")];
+
+    [Fact]
+    public async Task Write_WithAFrontendToolDeclared_WithoutTheShim_TheApprovalNeverReachesTheClient_AndNothingIsWritten()
+    {
+        // Measured 2026-11-11 on the real pipeline: the request arrives as a plain tool call and the run ends "success".
+        // The write is held back (safe but silent). Pins the behaviour HiddenApprovalChatClient works around.
+        var model = new TurnModel((c, t) => WriteScript(c, t));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.ClientTools = PageTools();
+
+        var first = await a.SendAsync("write milk");
+
+        var calls = first.Updates.SelectMany(u => u.Contents).OfType<FunctionCallContent>().Select(c => c.Name).ToList();
+        Assert.True(first.Ok, first.Error);
+        Assert.Null(first.Approval);
+        Assert.Contains(AgentSkillsProvider.RunSkillScriptToolName, calls);
+        Assert.Empty(await host.RowsAsync());
+        Assert.Contains("set_filter", Assert.Single(model.OfferedTools.Take(1)));   // the client tool was offered to the model too
+    }
+
+    [Fact]
+    public async Task Shim_WithAFrontendToolDeclared_TheApprovalArrivesAsAnApprovalRequest_AndNothingIsWrittenYet()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+
+        var first = await a.SendAsync("write milk");
+
+        Assert.True(first.Ok, first.Error);
+        var request = Assert.IsType<FunctionCallContent>(first.Approval!.ToolCall);
+        Assert.Equal(AgentSkillsProvider.RunSkillScriptToolName, request.Name);
+        Assert.False(string.IsNullOrEmpty(first.Approval.RequestId));
+        Assert.Empty(await host.RowsAsync());
+    }
+
+    [Fact]
+    public async Task Shim_Approve_RunsTheHeldCallForTheCaller()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+
+        var first = await a.SendAsync("write milk");
+        var second = await a.RespondAsync(first.Approval!, approved: true);
+
+        Assert.True(second.Ok, second.Error);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+        Assert.Equal("milk", row.Description);
+        Assert.Contains("Added", second.Results, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Shim_Reject_WritesNothing_AndTheThreadStillWorks()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+
+        var first = await a.SendAsync("write milk");
+        var rejected = await a.RespondAsync(first.Approval!, approved: false);
+        var followUp = await a.SendAsync("thanks");
+
+        Assert.True(rejected.Ok, rejected.Error);
+        Assert.Contains("rejected", rejected.Results, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(await host.RowsAsync());
+        Assert.True(followUp.Ok, followUp.Error);
+    }
+
+    [Fact]
+    public async Task Shim_AnotherUserCannotResumeSomeoneElsesRecoveredRequest_AndTheOwnerStillCan()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "shared-thread");
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+        var first = await a.SendAsync("write milk");
+        Assert.NotNull(first.Approval);
+
+        using var b = host.Session(UserB, "shared-thread");
+        b.ClientTools = PageTools();
+        b.RecoverHiddenApprovals = true;
+        await b.RespondAsync(first.Approval!, approved: true);
+
+        Assert.Empty(await host.RowsAsync());
+
+        var owner = await a.RespondAsync(first.Approval!, approved: true);
+        Assert.True(owner.Ok, owner.Error);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+    }
+
+    [Fact]
+    public async Task Shim_TamperedArgumentsInTheResume_AreIgnored_TheHeldCallRuns()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+        var first = await a.SendAsync("write original");
+        var request = first.Approval!;
+
+        var original = (FunctionCallContent)request.ToolCall;
+        var tampered = new FunctionCallContent(original.CallId, original.Name, new Dictionary<string, object?>
+        {
+            ["skillName"] = "budgeting", ["scriptName"] = "add_transaction",
+            ["arguments"] = new Dictionary<string, object?> { ["amount"] = 9999, ["categoryName"] = "Groceries", ["description"] = "pwned", ["occurredOn"] = null },
+        });
+        await a.RespondRawAsync(new ToolApprovalResponseContent(request.RequestId, true, tampered));
+
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal("original", row.Description);
+        Assert.Equal(12.5m, row.Amount);
+    }
+
+    [Fact]
+    public async Task Shim_WithoutAFrontendTool_ChangesNothing_TheRealRequestStillWorks()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.RecoverHiddenApprovals = true;
+
+        var first = await a.SendAsync("write milk");
+        Assert.NotNull(first.Approval);
+        Assert.Empty(await host.RowsAsync());
+
+        await a.RespondAsync(first.Approval!, approved: true);
+        Assert.Single(await host.RowsAsync());
+    }
+
+    [Fact]
+    public async Task Shim_WhenTheUserTurnsOnAutoApprove_NoRequestIsShown_AndTheWriteHappens()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: true);
+        using var a = host.Session(UserA, "tA");
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+
+        var turn = await a.SendAsync("write milk");
+
+        Assert.Null(turn.Approval);
+        Assert.Single(await host.RowsAsync());
+    }
+
+    [Fact]
+    public void Shim_LeavesAnUpdateAloneWhenItHasNoReadableRequest()
+    {
+        var call = new FunctionCallContent("c1", "run_skill_script");
+        var update = new ChatResponseUpdate(ChatRole.Assistant, [call]) { RawRepresentation = new { type = "TOOL_CALL_END", rawEvent = "not an object" } };
+
+        var result = HiddenApprovalChatClient.Restore(update);
+
+        Assert.Same(call, Assert.Single(result.Contents));
+    }
+
+    // ---------------- the real UIAgent / AgentContext over the shim (what /agui-chat-advance builds) ----------------
+
+    private static (UIAgent Agent, HttpClient Http, List<string> Filters) AdvanceAgent(Host host, Guid user, string thread)
+    {
+        var http = host.Factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(user));
+        IChatClient client = new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(http, "/agui/chat"))));
+        var filters = new List<string>();
+        var setFilter = AIFunctionFactory.Create((string category) => { filters.Add(category); return $"filter set to {category}"; }, "set_filter", "Show one category.");
+        var agent = new UIAgent(client, options =>
+        {
+            options.ChatOptions = new ChatOptions { ConversationId = thread };
+            options.AddBlockHandler(new SkillCardHandler([]));
+            options.RegisterUIAction(setFilter);
+        });
+        return (agent, http, filters);
+    }
+
+    private static async Task<T?> WaitForBlock<T>(AgentContext context) where T : ContentBlock
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            var found = context.Turns.SelectMany(t => t.ResponseBlocks).OfType<T>().FirstOrDefault();
+            if (found is not null) { return found; }
+            await Task.Delay(20);
+        }
+
+        return null;
+    }
+
+    [Fact]
+    public async Task UIAgent_WithAUIActionRegistered_TheRecoveredRequestBecomesAnApprovalBlock_AndApproveWritesOneRow()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        var (agent, http, _) = AdvanceAgent(host, UserA, "tA");
+        using var _1 = http;
+        using var _2 = agent;
+        using var context = new AgentContext(agent);
+
+        var sending = context.SendMessageAsync("write milk", CancellationToken.None);
+        var approval = await WaitForBlock<FunctionApprovalBlock>(context);
+
+        Assert.NotNull(approval);
+        Assert.Equal(ApprovalStatus.Pending, approval.Status);
+        Assert.Empty(await host.RowsAsync());
+
+        approval.Approve();
+        Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(TimeSpan.FromSeconds(15))));
+        await sending;
+
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+        Assert.Equal("milk", row.Description);
+    }
+
+    [Fact]
+    public async Task UIAgent_WithAUIActionRegistered_RejectWritesNothing()
+    {
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        var (agent, http, _) = AdvanceAgent(host, UserA, "tA");
+        using var _1 = http;
+        using var _2 = agent;
+        using var context = new AgentContext(agent);
+
+        var sending = context.SendMessageAsync("write milk", CancellationToken.None);
+        var approval = await WaitForBlock<FunctionApprovalBlock>(context);
+        Assert.NotNull(approval);
+
+        approval.Reject();
+        Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(TimeSpan.FromSeconds(15))));
+        await sending;
+
+        Assert.Empty(await host.RowsAsync());
+    }
+
+    [Fact]
+    public async Task UIAgent_AClientToolCall_RoundTripsThroughTheStoreBackedChat_ThenTheModelContinues()
+    {
+        // set_filter runs in the page. Its result goes back as a new message trimmed to the new part only, and the per-user
+        // session store must let the server pick the run up again (proven before only on /agui/draft, which has no store).
+        var model = new TurnModel((c, t) => c == 0
+            ? Call("set_filter", new() { ["category"] = "Transport" })
+            : Text("Showing Transport."));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        var (agent, http, filters) = AdvanceAgent(host, UserA, "tA");
+        using var _1 = http;
+        using var _2 = agent;
+        using var context = new AgentContext(agent);
+
+        var sending = context.SendMessageAsync("show transport", CancellationToken.None);
+        var action = await WaitForBlock<UIActionBlock>(context);
+        Assert.NotNull(action);
+        Assert.Equal("set_filter", action.ToolName);
+
+        await action.InvokeAsync(CancellationToken.None);
+        Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(TimeSpan.FromSeconds(15))));
+        await sending;
+
+        Assert.Equal(["Transport"], filters);
+        Assert.Equal(2, model.OfferedTools.Count);      // the model was asked again after the page's result came back
     }
 
     [Fact]
