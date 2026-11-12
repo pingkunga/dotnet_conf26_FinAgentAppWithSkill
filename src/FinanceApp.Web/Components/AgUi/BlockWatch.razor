@@ -1,0 +1,24 @@
+@implements IDisposable
+@using Microsoft.AspNetCore.Components.AI
+
+@* Draws nothing. Tells the page when a block is first drawn and every time it changes, so the page can react to a block that
+   ChatPage owns (fill the side form from an approval, reload the grid when the write's result arrives). *@
+
+@code {
+    [Parameter, EditorRequired]
+    public ContentBlock Block { get; set; } = default!;
+
+    /// <summary>Called when the block is first drawn and again on every change (so a block that already has its result is not missed).</summary>
+    [Parameter]
+    public EventCallback<ContentBlock> OnChanged { get; set; }
+
+    private IDisposable? _subscription;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _subscription = Block.OnChanged(() => _ = InvokeAsync(() => OnChanged.InvokeAsync(Block)));
+        await OnChanged.InvokeAsync(Block);
+    }
+
+    public void Dispose() => _subscription?.Dispose();
+}
