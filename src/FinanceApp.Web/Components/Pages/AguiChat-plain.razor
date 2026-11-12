@@ -1,0 +1,51 @@
+@page "/agui-chat-plain"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IDisposable
+@using AGUI.Client
+@using FinanceApp.Web.Services.AgUi
+@using Microsoft.AspNetCore.Components.AI
+@using Microsoft.Extensions.AI
+@inject AgUiHttpClientFactory ClientFactory
+@inject NavigationManager Nav
+
+<PageTitle>AG-UI chat (plain)</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-1">AG-UI chat (plain)</MudText>
+<MudText Typo="Typo.caption" Class="mb-3">
+    Simplified version: only <code>ChatPage</code> and the default components of Microsoft.AspNetCore.Components.AI. No custom block renderers, no skill cards,
+    no approval card of our own, no markdown wrapper. It talks to the same <code>/agui/chat</code> agent, so what you see is what the library draws by itself.
+    The real page is <MudLink Href="/agui-chat">/agui-chat</MudLink>.
+</MudText>
+
+<div class="ai-chat-frame">
+    <ChatPage Agent="_agent" Placeholder="e.g. convert 100 USD to THB" />
+</div>
+
+@code {
+    private UIAgent _agent = default!;
+    private HttpClient? _http;
+
+    protected override void OnInitialized()
+    {
+        var thread = Guid.NewGuid().ToString("N");
+
+        // A fresh token for THIS circuit's signed-in user is attached to every request (AgUiHttpClientFactory).
+        var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
+        _http = ClientFactory.CreateClient(baseAddress);
+
+        // The server keeps the conversation (per-user session store), so only the new messages are sent.
+        @* IChatClient client = new NewMessagesOnlyChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()))); *@
+            
+        IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()));
+
+        _agent = new UIAgent(client, new ChatOptions { ConversationId = thread });
+    }
+
+    public void Dispose()
+    {
+        _agent?.Dispose();
+        _http?.Dispose();
+    }
+}
