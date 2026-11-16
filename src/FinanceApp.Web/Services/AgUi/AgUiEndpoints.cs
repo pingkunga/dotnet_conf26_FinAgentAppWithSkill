@@ -35,6 +35,10 @@ public static class AgUiEndpoints
         // store. Writes wait for the user's approval according to THIS request's user toggles.
         group.MapAGUIServer(app.Services.GetRequiredService<Chat.ChatAgentRegistration>().Builder, "/chat");
 
+        // /agui-chat-advance: the same agent plus update_draft, whose result becomes the shared draft form (STATE_SNAPSHOT).
+        group.MapAGUIServer(app.Services.GetRequiredService<Chat.ChatAdvanceAgentRegistration>().Builder, "/chat-advance")
+            .WithMetadata(new AGUIStreamOptions().MapResultAsStateSnapshot(Draft.DraftTools.UpdateDraftName));
+
         if (DiagnosticsEnabled(app.Configuration, app.Environment))
         {
             // Echoes the identity the server resolved for THIS request. Never accepts an id from the caller.

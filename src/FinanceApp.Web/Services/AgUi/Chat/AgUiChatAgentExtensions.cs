@@ -5,6 +5,9 @@ namespace FinanceApp.Web.Services.AgUi.Chat;
 /// <summary>Carries the hosted-agent builder from registration time to endpoint mapping time.</summary>
 public sealed record ChatAgentRegistration(IHostedAgentBuilder Builder);
 
+/// <summary>Same, for the /agui/chat-advance agent (shared draft form).</summary>
+public sealed record ChatAdvanceAgentRegistration(IHostedAgentBuilder Builder);
+
 /// <summary>
 /// Registers the shared /agui/chat agent as a HOSTED agent with a per-user session store (Step S6).
 /// Spike evidence (S5 and Spike4a §17): approval resume only worked on this path
@@ -23,6 +26,13 @@ public static class AgUiChatAgentExtensions
             .WithInMemorySessionStore(withIsolation: true);
 
         builder.Services.AddSingleton(new ChatAgentRegistration(hosted));
+
+        // /agui/chat-advance: the same skills and per-user store, plus the shared-draft tool. A separate agent so /agui-chat is unchanged.
+        var advance = builder.AddAIAgent(
+                ChatAgentProvider.AdvanceAgentName,
+                (sp, name) => sp.GetRequiredService<ChatAgentProvider>().CreateAdvanceAgent(name))
+            .WithInMemorySessionStore(withIsolation: true);
+        builder.Services.AddSingleton(new ChatAdvanceAgentRegistration(advance));
         return builder;
     }
 }
