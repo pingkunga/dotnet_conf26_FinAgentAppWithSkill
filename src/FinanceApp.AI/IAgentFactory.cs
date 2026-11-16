@@ -1,4 +1,5 @@
 using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
 
 namespace FinanceApp.AI;
 
@@ -26,5 +27,8 @@ public interface IAgentFactory
     /// Stable agent name. Optional for in-process chat; required for an agent hosted through AG-UI
     /// (<c>MapAGUIServer</c> rejects an unnamed agent).
     /// </param>
-    AIAgent CreateAgent(AgentSkillsProvider skillsProvider, string? instructions = null, ToolApprovalAgentOptions? toolApprovalOptions = null, string? name = null);
+    /// <param name="tools">
+    /// Extra tools the agent runs itself, next to the skills (for example a tool whose result becomes shared state). Null adds none.
+    /// </param>
+    AIAgent CreateAgent(AgentSkillsProvider skillsProvider, string? instructions = null, ToolApprovalAgentOptions? toolApprovalOptions = null, string? name = null, IList<AITool>? tools = null);
 }
