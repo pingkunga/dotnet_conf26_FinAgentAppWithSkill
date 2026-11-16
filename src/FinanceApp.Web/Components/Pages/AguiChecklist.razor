@@ -1,0 +1,230 @@
+@page "/agui-checklist"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IDisposable
+@using System.Text.Json
+@using AGUI.Client
+@using FinanceApp.Web.Components.AgUi
+@using FinanceApp.Web.Services.AgUi
+@using FinanceApp.Web.Services.AgUi.Checklist
+@using Microsoft.AspNetCore.Components.AI
+@using Microsoft.Extensions.AI
+@inject AgUiHttpClientFactory ClientFactory
+@inject NavigationManager Nav
+@inject IConfiguration Configuration
+@inject IEnumerable<ISkillCardAdapter> CardAdapters
+
+<PageTitle>AG-UI monthly checklist</PageTitle>
+
+<MudText Typo="Typo.h5" Class="mb-1">AG-UI monthly checklist</MudText>
+<MudText Typo="Typo.caption" Class="mb-3">
+    Experiment for shared state that changes step by step. Ask "do my monthly checklist": the server sends the fixed list once (STATE_SNAPSHOT),
+    then each step the assistant really checked arrives as a small STATE_DELTA that this page applies itself. The assistant can only set a step's
+    status and a short note; it cannot add steps or touch the receipts step, which is yours. Saving to a goal still waits for your approval in the chat.
+    Nothing from the checklist is stored. Endpoint: /agui/checklist.
+</MudText>
+
+<MudGrid>
+    <MudItem xs="12" md="5">
+        <MudPaper Class="pa-3" Elevation="3">
+            <MudText Typo="Typo.subtitle1">Checklist @(_agent.State.Value.Month)</MudText>
+            @if (_agent.State.Value.Steps.Count == 0)
+            {
+                <MudText Typo="Typo.caption">Not started. Ask the assistant to do your monthly checklist.</MudText>
+            }
+            else
+            {
+                <MudList T="string" Dense="true">
+                    @foreach (var step in _agent.State.Value.Steps)
+                    {
+                        <MudListItem T="string">
+                            <div class="d-flex align-center">
+                                <MudChip T="string" Size="Size.Small" Color="@ColorOf(step.Status)" Class="mr-2">@Symbol(step.Status) @step.Status</MudChip>
+                                <div>
+                                    <MudText Typo="Typo.body2">@step.Title</MudText>
+                                    @if (!string.IsNullOrEmpty(step.Note))
+                                    {
+                                        @* Model text: shown as plain text, never as markup. *@
+                                        <MudText Typo="Typo.caption">@step.Note</MudText>
+                                    }
+                                    @if (step.UserOnly)
+                                    {
+                                        <MudLink Href="/Receipts" Typo="Typo.caption">Open Receipts</MudLink>
+                                    }
+                                </div>
+                            </div>
+                        </MudListItem>
+                    }
+                </MudList>
+            }
+            <MudText Typo="Typo.caption" Class="mt-2">Updates received: @_snapshots snapshot, @_deltas delta</MudText>
+        </MudPaper>
+    </MudItem>
+
+    <MudItem xs="12" md="7">
+        <div class="ai-chat-frame">
+            <ChatPage @key="_thread" Agent="_agent" Placeholder="e.g. do my monthly checklist">
+                <Header>
+                    <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
+                </Header>
+                <MessageListContent>
+                    <BlockRenderer TBlock="FunctionApprovalBlock" Context="approval">
+                        <ApprovalCard Approval="approval" Status="StatusOf(approval)" Skipped="SkipRepeat(approval)" ShowDebug="_showToolDebug"
+                                      OnApprove="@(() => Decide(approval, ApprovalStatus.Approved))" OnReject="@(() => Decide(approval, ApprovalStatus.Rejected))" />
+                    </BlockRenderer>
+                    <BlockRenderer TBlock="SkillCardBlock" Context="b">
+                        <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+                            <ToolChip Block="b" ShowDebug="_showToolDebug" />
+                            <SkillCardView Card="b.Card" />
+                        </MudPaper>
+                    </BlockRenderer>
+                    <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b" When="@(x => x is not SkillCardBlock)">
+                        <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+                            <ToolChip Block="b" ShowDebug="_showToolDebug" />
+                        </MudPaper>
+                    </BlockRenderer>
+                </MessageListContent>
+            </ChatPage>
+        </div>
+    </MudItem>
+</MudGrid>
+
+@code {
+    private static readonly JsonSerializerOptions StateJson = new(JsonSerializerDefaults.Web);
+
+    private readonly RejectedCallGuard _guard = new();
+    private readonly HashSet<string> _autoRejected = [];
+    private readonly Dictionary<string, ApprovalStatus> _decided = [];
+    private NewMessagesOnlyChatClient _trim = default!;
+    private UIAgent<ChecklistState> _agent = default!;
+    private IDisposable? _stateSub;
+    private HttpClient? _http;
+    private string _thread = "";
+    private IReadOnlyList<ISkillCardAdapter> _cardAdapters = [];
+    private bool _showToolDebug;
+    private int _snapshots;
+    private int _deltas;
+
+    protected override void OnInitialized()
+    {
+        _showToolDebug = Configuration.GetValue("AgUi:LogModelInput", false);
+        _cardAdapters = [.. CardAdapters];
+        StartChat();
+    }
+
+    private void NewChat()
+    {
+        TearDown();
+        StartChat();
+    }
+
+    private void StartChat()
+    {
+        _thread = Guid.NewGuid().ToString("N");
+        var thread = _thread;
+        _snapshots = 0;
+        _deltas = 0;
+
+        var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
+        _http = ClientFactory.CreateClient(baseAddress);
+        // The server keeps the conversation (per-user session store), so the client sends only the new messages.
+        _trim = new NewMessagesOnlyChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/checklist").ToString())));
+        IChatClient client = new MarkdownRichTextChatClient(_trim);
+        _guard.Clear();
+        _autoRejected.Clear();
+        _decided.Clear();
+
+        // No frontend tool is declared here, so approval cards arrive the plain way (no shim needed).
+        _agent = new UIAgent<ChecklistState>(client, options =>
+        {
+            options.ChatOptions = new ChatOptions { ConversationId = thread };
+            options.AddBlockHandler(new SkillCardHandler(_cardAdapters));
+            options.StateMapper = c =>
+            {
+                switch (c.Update.RawRepresentation)
+                {
+                    case AGUI.Abstractions.StateSnapshotEvent snap when snap.Snapshot.Deserialize<ChecklistState>(StateJson) is { } state:
+                        _snapshots++;
+                        c.SetState(state);
+                        break;
+                    case AGUI.Abstractions.StateDeltaEvent delta:
+                        // The package does not apply a delta by itself: this page does, and ignores anything it does not recognise.
+                        _deltas++;
+                        c.SetState(ChecklistDelta.Apply(_agent.State.Value, delta.Delta));
+                        break;
+                }
+            };
+        }, new ChecklistState());
+        _stateSub = _agent.State.OnChanged(() => InvokeAsync(StateHasChanged));
+    }
+
+    private static string Symbol(string status) => status switch
+    {
+        ChecklistDefaults.Done => "✔",
+        ChecklistDefaults.Doing => "…",
+        ChecklistDefaults.Skipped => "–",
+        _ => "○",
+    };
+
+    private static Color ColorOf(string status) => status switch
+    {
+        ChecklistDefaults.Done => Color.Success,
+        ChecklistDefaults.Doing => Color.Info,
+        ChecklistDefaults.Skipped => Color.Warning,
+        _ => Color.Default,
+    };
+
+    // What the user chose on each card, set at the click so the buttons go away at once (the block's own Status follows a moment later).
+    private ApprovalStatus StatusOf(FunctionApprovalBlock approval)
+        => approval.Status != ApprovalStatus.Pending ? approval.Status
+            : _decided.TryGetValue(approval.Id, out var chosen) ? chosen : ApprovalStatus.Pending;
+
+    private void Decide(FunctionApprovalBlock approval, ApprovalStatus choice)
+    {
+        if (StatusOf(approval) != ApprovalStatus.Pending)
+        {
+            return;
+        }
+
+        _decided[approval.Id] = choice;
+        if (choice == ApprovalStatus.Approved)
+        {
+            approval.Approve();
+            return;
+        }
+
+        _guard.Remember(_trim.UserTurn, approval.ToolName, approval.Arguments);
+        approval.Reject();
+    }
+
+    // A small model often repeats a call right after a Reject: reject the repeat for the user instead of showing the same card again.
+    private bool SkipRepeat(FunctionApprovalBlock approval)
+    {
+        if (_decided.ContainsKey(approval.Id) && !_autoRejected.Contains(approval.Id))
+        {
+            return false;
+        }
+
+        if (!_guard.IsRepeat(_trim.UserTurn, approval.ToolName, approval.Arguments))
+        {
+            return false;
+        }
+
+        if (_autoRejected.Add(approval.Id))
+        {
+            _ = InvokeAsync(() => approval.Reject());
+        }
+
+        return true;
+    }
+
+    private void TearDown()
+    {
+        _stateSub?.Dispose();
+        _agent?.Dispose();
+        _http?.Dispose();
+    }
+
+    public void Dispose() => TearDown();
+}

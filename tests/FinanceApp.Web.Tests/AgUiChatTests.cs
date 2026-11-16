@@ -248,6 +248,9 @@ public sealed class AgUiChatTests
 
             /// <summary>The shared-state snapshots the server sent (STATE_SNAPSHOT), as JSON text.</summary>
             public List<string> Snapshots => [.. Updates.Select(u => u.RawRepresentation).OfType<AGUI.Abstractions.StateSnapshotEvent>().Select(s => s.Snapshot.GetRawText())];
+
+            /// <summary>The state deltas (STATE_DELTA, RFC 6902 patches) the server sent, as JSON text, in order.</summary>
+            public List<string> Deltas => [.. Updates.Select(u => u.RawRepresentation).OfType<AGUI.Abstractions.StateDeltaEvent>().Select(d => d.Delta.GetRawText())];
         }
 
         public Task<Turn> SendAsync(string text) => RunAsync(new ChatMessage(ChatRole.User, text));
@@ -1400,5 +1403,218 @@ public sealed class AgUiChatTests
         var row = Assert.Single(await host.RowsAsync());
         Assert.Equal(41m, row.Amount);
         Assert.Equal(DateOnly.FromDateTime(DateTime.Now), row.OccurredOn);   // no date given => today
+    }
+
+    // ---------------- /agui/checklist: the monthly checklist (start_checklist -> STATE_SNAPSHOT, set_checklist_step -> STATE_DELTA) ----------------
+
+    private const string ChecklistPath = "/agui/checklist";
+
+    private static ChatResponseUpdate SetStep(string stepId, string status, string? note = null)
+        => Call("set_checklist_step", new() { ["stepId"] = stepId, ["status"] = status, ["note"] = note });
+
+    private static FinanceApp.Web.Services.AgUi.Checklist.ChecklistState Replay(Session.Turn turn)
+    {
+        var state = System.Text.Json.JsonSerializer.Deserialize<FinanceApp.Web.Services.AgUi.Checklist.ChecklistState>(
+            Assert.Single(turn.Snapshots), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+        foreach (var delta in turn.Deltas)
+        {
+            state = FinanceApp.Web.Services.AgUi.Checklist.ChecklistDelta.Apply(state, System.Text.Json.JsonDocument.Parse(delta).RootElement);
+        }
+
+        return state;
+    }
+
+    [Fact]
+    public async Task Checklist_StartThenSetStep_ArrivesAsOneSnapshotThenDeltas_AndWritesNothing()
+    {
+        var model = new TurnModel((c, t) => c switch
+        {
+            0 => Call("start_checklist", []),
+            1 => SetStep("budgets", "done", "Groceries 82% used"),
+            2 => SetStep("transactions", "doing"),
+            _ => Text("Two steps checked."),
+        });
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = ChecklistPath;
+
+        var turn = await a.SendAsync("do my monthly checklist");
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Equal(2, turn.Deltas.Count);
+        Assert.Contains("/steps/0/status", turn.Deltas[0]);
+        var state = Replay(turn);
+        Assert.Equal("done", state.Steps[0].Status);
+        Assert.Equal("Groceries 82% used", state.Steps[0].Note);
+        Assert.Equal("doing", state.Steps[1].Status);
+        Assert.Equal("todo", state.Steps[2].Status);
+        Assert.Empty(await host.RowsAsync());          // a checklist is only something to look at; nothing is saved
+    }
+
+    [Fact]
+    public async Task Checklist_OffersItsTwoTools_ButTheOtherAgentsDoNot()
+    {
+        var model = new TurnModel((c, t) => Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+
+        using (var checklist = host.Session(UserA, "t1")) { checklist.Endpoint = ChecklistPath; await checklist.SendAsync("hi"); }
+        using (var plain = host.Session(UserA, "t2")) { await plain.SendAsync("hi"); }
+        using (var advance = host.Session(UserA, "t3")) { advance.Endpoint = Advance; await advance.SendAsync("hi"); }
+
+        var offered = model.OfferedTools.ToList();
+        Assert.Contains("start_checklist", offered[0]);
+        Assert.Contains("set_checklist_step", offered[0]);
+        Assert.DoesNotContain("update_draft", offered[0]);
+        Assert.DoesNotContain("start_checklist", offered[1]);
+        Assert.DoesNotContain("set_checklist_step", offered[2]);
+    }
+
+    [Fact]
+    public async Task Checklist_AStepTheModelMakesUpOrOnlyTheUserOwns_OrAStatusOutsideTheList_ChangesNothing()
+    {
+        var model = new TurnModel((c, t) => c switch
+        {
+            0 => Call("start_checklist", []),
+            1 => SetStep("../../admin", "done"),
+            2 => SetStep("receipts", "done"),          // the user's own step
+            3 => SetStep("budgets", "all"),             // not a status
+            4 => SetStep("budgets", "done", "ok"),      // the one valid call
+            _ => Text("done"),
+        });
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = ChecklistPath;
+
+        var turn = await a.SendAsync("checklist");
+
+        Assert.True(turn.Ok, turn.Error);
+        var state = Replay(turn);
+        Assert.Equal("done", state.Steps[0].Status);
+        Assert.All(state.Steps.Skip(1), step => Assert.Equal("todo", step.Status));
+        Assert.Equal("todo", state.Steps.Single(s => s.Id == "receipts").Status);
+    }
+
+    [Fact]
+    public async Task Checklist_TwoUsersOnTheSameThreadId_NeverShareState()
+    {
+        var model = new TurnModel((c, t) => t.StartsWith("a:", StringComparison.Ordinal)
+            ? c switch { 0 => Call("start_checklist", []), 1 => SetStep("budgets", "done", "A's note"), _ => Text("ok") }
+            : c switch { 0 => Call("start_checklist", []), _ => Text("ok") });
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "same-thread");
+        using var b = host.Session(UserB, "same-thread");
+        a.Endpoint = ChecklistPath;
+        b.Endpoint = ChecklistPath;
+
+        var turnA = await a.SendAsync("a: checklist");
+        var turnB = await b.SendAsync("b: checklist");
+
+        Assert.True(turnA.Ok, turnA.Error);
+        Assert.True(turnB.Ok, turnB.Error);
+        Assert.Equal("done", Replay(turnA).Steps[0].Status);
+        Assert.Empty(turnB.Deltas);
+        Assert.Equal("todo", Replay(turnB).Steps[0].Status);
+        Assert.DoesNotContain(model.Seen, seen => seen.Contains("A's note") && seen.Contains("b: checklist"));
+    }
+
+    [Fact]
+    public async Task Checklist_SeveralMessagesInOneThread_EachDeltaArrivesAndTheStateKeepsBuilding()
+    {
+        var model = new TurnModel((c, t) => t switch
+        {
+            "start" => c == 0 ? Call("start_checklist", []) : Text("started"),
+            "budgets" => c == 0 ? SetStep("budgets", "done", "ok") : Text("noted"),
+            "goals" => c == 0 ? SetStep("goals", "skipped", "no goal") : Text("noted"),
+            _ => Text("ok"),
+        });
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = ChecklistPath;
+
+        var first = await a.SendAsync("start");
+        var second = await a.SendAsync("budgets");
+        var third = await a.SendAsync("goals");
+
+        Assert.True(first.Ok && second.Ok && third.Ok, first.Error + second.Error + third.Error);
+        var state = Replay(first);
+        foreach (var delta in second.Deltas.Concat(third.Deltas))
+        {
+            state = FinanceApp.Web.Services.AgUi.Checklist.ChecklistDelta.Apply(state, System.Text.Json.JsonDocument.Parse(delta).RootElement);
+        }
+
+        Assert.Equal("done", state.Steps[0].Status);
+        Assert.Equal("skipped", state.Steps[2].Status);
+        Assert.Equal("no goal", state.Steps[2].Note);
+    }
+
+    [Fact]
+    public async Task Checklist_AFullRunOfManyToolCalls_KeepsTheToolsToTheEnd_WhileThePlainChatLosesThemAfterTheCap()
+    {
+        // 14 tool results in one user message: more than the plain chat's cap of 8, the amount one checklist run really needs.
+        string[] ids = ["budgets", "transactions", "goals", "fx"];
+        var model = new TurnModel((c, t) => c == 0 ? Call("start_checklist", [])
+            : c <= 13 ? SetStep(ids[c % 4], "doing", "n" + c)
+            : Text("all steps checked"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = ChecklistPath;
+
+        var turn = await a.SendAsync("do my monthly checklist");
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Equal(13, turn.Deltas.Count);
+        // The model still had set_checklist_step on its 14th call (it was not left to write the call out as text).
+        Assert.Contains("set_checklist_step", model.OfferedTools.ToList()[13]);
+
+        // The same run on the plain chat loses its tools after 8 results: that is the cap the checklist agent must not share.
+        var plainModel = new TurnModel((c, t) => c < 12 ? Load("budgeting") : Text("done"));
+        await using var plainHost = new Host(plainModel);
+        await plainHost.SeedAsync(aAutoWrites: false);
+        using var plain = plainHost.Session(UserA, "tP");
+        await plain.SendAsync("many calls");
+        Assert.Empty(plainModel.OfferedTools.ToList()[9]);
+    }
+
+    [Fact]
+    public void ChecklistDelta_ADeltaBeforeAnySnapshot_ChangesNothing_AndOddOperationsAreIgnored()
+    {
+        var patch = System.Text.Json.JsonDocument.Parse(
+            "[{\"op\":\"replace\",\"path\":\"/steps/0/status\",\"value\":\"done\"}]").RootElement;
+        var empty = FinanceApp.Web.Services.AgUi.Checklist.ChecklistDelta.Apply(null, patch);
+        Assert.Empty(empty.Steps);
+
+        var state = FinanceApp.Web.Services.AgUi.Checklist.ChecklistDefaults.ForMonth(new DateOnly(2026, 11, 16));
+        var odd = System.Text.Json.JsonDocument.Parse("""
+            [{"op":"remove","path":"/steps/0"},
+             {"op":"replace","path":"/steps/99/status","value":"done"},
+             {"op":"replace","path":"/steps/0/status","value":"banana"},
+             {"op":"replace","path":"/steps/0/id","value":"hacked"},
+             {"op":"replace","path":"/month","value":"x"},
+             {"op":"replace","path":"/steps/1/status","value":"done"}]
+            """).RootElement;
+
+        var next = FinanceApp.Web.Services.AgUi.Checklist.ChecklistDelta.Apply(state, odd);
+
+        Assert.Equal("todo", next.Steps[0].Status);
+        Assert.Equal("budgets", next.Steps[0].Id);
+        Assert.Equal("2026-11", next.Month);
+        Assert.Equal("done", next.Steps[1].Status);          // the one operation that was valid
+        Assert.Equal("todo", state.Steps[1].Status);         // the old state is never mutated
+    }
+
+    [Fact]
+    public void ChecklistTools_ANoteIsBoundedAndStripsControlCharacters()
+    {
+        var tooLong = new string('x', 500);
+        Assert.Equal(FinanceApp.Web.Services.AgUi.Checklist.ChecklistTools.MaxNoteChars,
+            FinanceApp.Web.Services.AgUi.Checklist.ChecklistTools.CleanNote(tooLong).Length);
+        Assert.Equal("ab", FinanceApp.Web.Services.AgUi.Checklist.ChecklistTools.CleanNote("a\u0000\nb"));
+        Assert.Equal("", FinanceApp.Web.Services.AgUi.Checklist.ChecklistTools.CleanNote(null));
     }
 }

@@ -39,6 +39,12 @@ public static class AgUiEndpoints
         group.MapAGUIServer(app.Services.GetRequiredService<Chat.ChatAdvanceAgentRegistration>().Builder, "/chat-advance")
             .WithMetadata(new AGUIStreamOptions().MapResultAsStateSnapshot(Draft.DraftTools.UpdateDraftName));
 
+        // /agui-checklist: the monthly checklist. start_checklist is the first snapshot, each set_checklist_step is a STATE_DELTA.
+        group.MapAGUIServer(app.Services.GetRequiredService<Chat.ChecklistAgentRegistration>().Builder, "/checklist")
+            .WithMetadata(new AGUIStreamOptions()
+                .MapResultAsStateSnapshot(Checklist.ChecklistTools.StartName)
+                .MapResultAsStateDelta(Checklist.ChecklistTools.SetStepName));
+
         if (DiagnosticsEnabled(app.Configuration, app.Environment))
         {
             // Echoes the identity the server resolved for THIS request. Never accepts an id from the caller.

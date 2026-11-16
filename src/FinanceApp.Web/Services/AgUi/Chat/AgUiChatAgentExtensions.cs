@@ -8,6 +8,9 @@ public sealed record ChatAgentRegistration(IHostedAgentBuilder Builder);
 /// <summary>Same, for the /agui/chat-advance agent (shared draft form).</summary>
 public sealed record ChatAdvanceAgentRegistration(IHostedAgentBuilder Builder);
 
+/// <summary>Same, for the /agui/checklist agent (monthly checklist as shared state).</summary>
+public sealed record ChecklistAgentRegistration(IHostedAgentBuilder Builder);
+
 /// <summary>
 /// Registers the shared /agui/chat agent as a HOSTED agent with a per-user session store (Step S6).
 /// Spike evidence (S5 and Spike4a §17): approval resume only worked on this path
@@ -33,6 +36,13 @@ public static class AgUiChatAgentExtensions
                 (sp, name) => sp.GetRequiredService<ChatAgentProvider>().CreateAdvanceAgent(name))
             .WithInMemorySessionStore(withIsolation: true);
         builder.Services.AddSingleton(new ChatAdvanceAgentRegistration(advance));
+
+        // /agui/checklist: the same skills and per-user store, plus the monthly-checklist tools (STATE_SNAPSHOT then STATE_DELTA).
+        var checklist = builder.AddAIAgent(
+                ChatAgentProvider.ChecklistAgentName,
+                (sp, name) => sp.GetRequiredService<ChatAgentProvider>().CreateChecklistAgent(name))
+            .WithInMemorySessionStore(withIsolation: true);
+        builder.Services.AddSingleton(new ChecklistAgentRegistration(checklist));
         return builder;
     }
 }

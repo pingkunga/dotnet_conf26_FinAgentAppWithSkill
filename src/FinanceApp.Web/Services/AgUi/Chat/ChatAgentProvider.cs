@@ -71,12 +71,47 @@ public sealed class ChatAgentProvider(
         + "and description (the draft's note); never pass 'category' or 'note' to add_transaction. "
         + "After update_draft, say what you did in one short sentence.";
 
-    public AIAgent CreateAgent(string name) => Build(name, withDraft: false);
+    public const string ChecklistAgentName = "checklist";
+
+    /// <summary>
+    /// Extra rules for /agui/checklist. The step list is fixed by the server; the agent only reports progress, one step at a time,
+    /// after it has really checked that step with a skill.
+    /// </summary>
+    public const string ChecklistInstructions =
+        " The user can ask for a monthly checklist. Call start_checklist once to show it. Then work through the steps you can check, one at a time: "
+        + "for each, first use the skill that really checks it (budgets: check_budget_status; transactions: list_transactions; goals: the savings goals; "
+        + "fx: exchange-rates), then call set_checklist_step with that step's stepId, a status (todo, doing, done or skipped) and a short note with the result. "
+        + "Valid stepId values are exactly: budgets, transactions, goals, fx. Never tick a step you did not check. "
+        + "The receipts step is the user's: do not set it. Saving money to a goal needs the user's approval like any write. After the last step, say what is left in one short sentence.";
+
+    /// <summary>
+    /// One checklist run is start + (load/run a skill + set a step) for each step, well over the normal cap of
+    /// <see cref="ToolLimitChatClient.DefaultMaxToolResultsPerTurn"/>. Past the cap the model has no tools and writes its next call as text
+    /// (seen on screen: a literal tool_call for set_checklist_step in the chat), so this agent gets a higher one.
+    /// </summary>
+    public const int ChecklistMaxToolResultsPerTurn = 40;
+
+    public AIAgent CreateAgent(string name) => Build(name, extraInstructions: null, tools: null, wrap: null);
 
     /// <summary>The same agent plus the shared-draft tool and the state wrapper, for /agui/chat-advance only.</summary>
-    public AIAgent CreateAdvanceAgent(string name) => Build(name, withDraft: true);
+    public AIAgent CreateAdvanceAgent(string name) => Build(
+        name,
+        AdvanceInstructions,
+        [AIFunctionFactory.Create(Draft.DraftTools.UpdateDraft, Draft.DraftTools.UpdateDraftName)],
+        agent => new Draft.DraftStateAgent(agent, loggerFactory.CreateLogger<Draft.DraftStateAgent>()));
 
-    private AIAgent Build(string name, bool withDraft)
+    /// <summary>The same agent plus the two checklist tools (snapshot, then deltas), for /agui/checklist only.</summary>
+    public AIAgent CreateChecklistAgent(string name) => Build(
+        name,
+        ChecklistInstructions,
+        [
+            AIFunctionFactory.Create(Checklist.ChecklistTools.StartChecklist, Checklist.ChecklistTools.StartName),
+            AIFunctionFactory.Create(Checklist.ChecklistTools.SetChecklistStep, Checklist.ChecklistTools.SetStepName),
+        ],
+        wrap: null,
+        maxToolResultsPerTurn: configuration.GetValue("AgUi:ChecklistMaxToolResultsPerTurn", ChecklistMaxToolResultsPerTurn));
+
+    private AIAgent Build(string name, string? extraInstructions, IList<AITool>? tools, Func<AIAgent, AIAgent>? wrap, int? maxToolResultsPerTurn = null)
     {
         var skillsRoot = Path.Combine(AppContext.BaseDirectory, "skills");
         var scopeFactory = services.GetRequiredService<IServiceScopeFactory>();
@@ -106,19 +141,19 @@ public sealed class ChatAgentProvider(
         // After a Reject, or after too many tool calls for one question, the model may only answer in text
         // (a small model otherwise loops on the same call and the user has to keep pressing Approve/Reject).
         model = new ToolLimitChatClient(
-            model, configuration.GetValue("AgUi:MaxToolResultsPerTurn", ToolLimitChatClient.DefaultMaxToolResultsPerTurn));
+            model, maxToolResultsPerTurn ?? configuration.GetValue("AgUi:MaxToolResultsPerTurn", ToolLimitChatClient.DefaultMaxToolResultsPerTurn));
 
         var approval = new ToolApprovalAgentOptions { AutoApprovalRules = [IsAutoApprovedAsync] };
         var logging = services.GetService<SkillCallLoggingOptions>() ?? new SkillCallLoggingOptions();
         var agent = new AgentFactory(model, loggerFactory)
             .CreateAgent(
                 skills,
-                withDraft ? Instructions + AdvanceInstructions : Instructions,
+                Instructions + extraInstructions,
                 approval,
                 name,
-                withDraft ? [AIFunctionFactory.Create(Draft.DraftTools.UpdateDraft, Draft.DraftTools.UpdateDraftName)] : null)
+                tools)
             .WithSkillCallLogging(loggerFactory.CreateLogger(typeof(SkillCallLogging)), LoggedUser, logging);
 
-        return withDraft ? new Draft.DraftStateAgent(agent, loggerFactory.CreateLogger<Draft.DraftStateAgent>()) : agent;
+        return wrap is null ? agent : wrap(agent);
     }
 }
