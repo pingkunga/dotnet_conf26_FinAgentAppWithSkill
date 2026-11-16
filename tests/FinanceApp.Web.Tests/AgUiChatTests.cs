@@ -47,6 +47,9 @@ public sealed class AgUiChatTests
         public ConcurrentQueue<string> Instructions { get; } = new();
         public ConcurrentQueue<int> UserTextCounts { get; } = new();
 
+        /// <summary>Everything the model was sent, one entry per call (role: text lines), to check what reached it.</summary>
+        public ConcurrentQueue<string> Seen { get; } = new();
+
         /// <summary>A model can only call tools it was offered: with none offered it answers in text.</summary>
         public bool OnlyCallsOfferedTools { get; init; }
 
@@ -57,6 +60,7 @@ public sealed class AgUiChatTests
             OfferedTools.Enqueue((options?.Tools ?? []).Select(t => t.Name).ToList());
             Instructions.Enqueue(options?.Instructions ?? "");
             var list = messages.ToList();
+            Seen.Enqueue(string.Join("\n", list.Select(m => m.Role + ": " + m.Text)));
             var lastUser = list.FindLastIndex(m => m.Role == ChatRole.User && m.Contents.OfType<TextContent>().Any());
             UserTextCounts.Enqueue(list.Count(m => m.Role == ChatRole.User && m.Contents.OfType<TextContent>().Any()));
             var text = lastUser < 0 ? "" : list[lastUser].Text ?? "";
@@ -197,7 +201,7 @@ public sealed class AgUiChatTests
     private sealed class Session : IDisposable
     {
         private readonly HttpClient _http;
-        private readonly IChatClient _raw;
+        private IChatClient _raw = default!;
         private readonly bool _trim;
         private IChatClient? _client;
         private readonly string _thread;
@@ -209,11 +213,16 @@ public sealed class AgUiChatTests
         /// <summary>Put <see cref="HiddenApprovalChatClient"/> over the AG-UI client (what /agui-chat-advance does). Set before the first call.</summary>
         public bool RecoverHiddenApprovals { get; set; }
 
+        /// <summary>Which AG-UI endpoint to talk to. Set before the first call.</summary>
+        public string Endpoint { get; set; } = "/agui/chat";
+
+        /// <summary>The shared form the page sends with each request (client state). Null sends none.</summary>
+        public object? State { get; set; }
+
         public Session(Host host, Guid? user, string thread, bool trim)
         {
             _http = host.Factory.CreateClient();
             if (user is { } u) { _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(u)); }
-            _raw = new AGUIChatClient(new AGUIChatClientOptions(_http, "/agui/chat"));
             _trim = trim;
             _thread = thread;
         }
@@ -222,6 +231,7 @@ public sealed class AgUiChatTests
         {
             if (_client is null)
             {
+                _raw = new AGUIChatClient(new AGUIChatClientOptions(_http, Endpoint));
                 IChatClient c = RecoverHiddenApprovals ? new HiddenApprovalChatClient(_raw) : _raw;
                 _client = _trim ? new NewMessagesOnlyChatClient(c) : c;
             }
@@ -235,6 +245,9 @@ public sealed class AgUiChatTests
             public string Text => string.Concat(Updates.SelectMany(u => u.Contents).OfType<TextContent>().Select(t => t.Text));
             public string Results => string.Concat(Updates.SelectMany(u => u.Contents).OfType<FunctionResultContent>().Select(r => r.Result?.ToString()));
             public bool Ok => Error is null;
+
+            /// <summary>The shared-state snapshots the server sent (STATE_SNAPSHOT), as JSON text.</summary>
+            public List<string> Snapshots => [.. Updates.Select(u => u.RawRepresentation).OfType<AGUI.Abstractions.StateSnapshotEvent>().Select(s => s.Snapshot.GetRawText())];
         }
 
         public Task<Turn> SendAsync(string text) => RunAsync(new ChatMessage(ChatRole.User, text));
@@ -251,7 +264,14 @@ public sealed class AgUiChatTests
             string? error = null;
             try
             {
-                await foreach (var u in Client().GetStreamingResponseAsync(History, new ChatOptions { ConversationId = _thread, Tools = ClientTools }))
+                var options = new ChatOptions { ConversationId = _thread, Tools = ClientTools };
+                if (State is not null)
+                {
+                    var state = System.Text.Json.JsonSerializer.SerializeToElement(State);
+                    options.RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput { ThreadId = _thread, State = state };
+                }
+
+                await foreach (var u in Client().GetStreamingResponseAsync(History, options))
                 {
                     updates.Add(u);
                     var err = u.Contents.OfType<ErrorContent>().FirstOrDefault();
@@ -676,6 +696,173 @@ public sealed class AgUiChatTests
 
         Assert.Equal(["Transport"], filters);
         Assert.Equal(2, model.OfferedTools.Count);      // the model was asked again after the page's result came back
+    }
+
+    // ---------------- /agui/chat-advance: the same agent plus the shared draft form (update_draft -> STATE_SNAPSHOT) ----------------
+
+    private const string Advance = "/agui/chat-advance";
+
+    private static ChatResponseUpdate UpdateDraft(decimal amount, string category, string note)
+        => Call("update_draft", new() { ["draft"] = new Dictionary<string, object?> { ["amount"] = amount, ["category"] = category, ["note"] = note } });
+
+    [Fact]
+    public async Task Advance_UpdateDraft_ArrivesAtTheClientAsAStateSnapshot_AndWritesNothing()
+    {
+        var model = new TurnModel((c, t) => c == 0 ? UpdateDraft(120, "Groceries", "lunch") : Text("Filled the form."));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+
+        var turn = await a.SendAsync("lunch 120 baht");
+
+        Assert.True(turn.Ok, turn.Error);
+        var snapshot = Assert.Single(turn.Snapshots);
+        Assert.Contains("\"amount\":120", snapshot);
+        Assert.Contains("Groceries", snapshot);
+        Assert.Contains("lunch", snapshot);
+        Assert.Empty(await host.RowsAsync());          // a draft is only something to look at; nothing is saved
+    }
+
+    [Fact]
+    public void AdvanceInstructions_NameTheRealAddTransactionParameters()
+    {
+        // The model once reused update_draft's field names ("category", "note") for add_transaction and the call failed.
+        Assert.Contains("categoryName", ChatAgentProvider.AdvanceInstructions);
+        Assert.Contains("description", ChatAgentProvider.AdvanceInstructions);
+    }
+
+    [Fact]
+    public async Task Advance_OffersUpdateDraft_ButTheOriginalChatDoesNot()
+    {
+        var model = new TurnModel((c, t) => Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+
+        using (var advance = host.Session(UserA, "tA"))
+        {
+            advance.Endpoint = Advance;
+            await advance.SendAsync("hi");
+        }
+
+        using (var plain = host.Session(UserA, "tB"))
+        {
+            await plain.SendAsync("hi");
+        }
+
+        var offered = model.OfferedTools.ToList();
+        Assert.Contains("update_draft", offered[0]);
+        Assert.DoesNotContain("update_draft", offered[1]);
+    }
+
+    [Fact]
+    public async Task Advance_TheUsersFormReachesTheModelAsLabelledData_AndAForgedUserIdDoesNot()
+    {
+        var victim = Guid.NewGuid();
+        var model = new TurnModel((c, t) => Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+        a.State = new { userId = victim, draft = new { amount = 45, category = "Transport", note = "taxi", userId = victim } };
+
+        await a.SendAsync("what is in my form?");
+
+        var seen = Assert.Single(model.Seen);
+        Assert.Contains(Web.Services.AgUi.Draft.DraftStateAgent.StatePrefix, seen);
+        Assert.Contains("\"amount\":45", seen);
+        Assert.Contains("taxi", seen);
+        Assert.DoesNotContain(victim.ToString(), seen);
+    }
+
+    [Fact]
+    public async Task Advance_AnotherUsersDraft_NeverReachesTheModelForThisUser()
+    {
+        var model = new TurnModel((c, t) => t.StartsWith("lunch", StringComparison.Ordinal) && c == 0 ? UpdateDraft(99, "Groceries", "secret-note") : Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tSame");
+        using var b = host.Session(UserB, "tSame");      // the same thread id on purpose: the store is keyed by user
+        a.Endpoint = Advance;
+        b.Endpoint = Advance;
+
+        await a.SendAsync("lunch 99");
+        await b.SendAsync("hello");
+
+        var forB = model.Seen.Last();
+        Assert.DoesNotContain("secret-note", forB);
+    }
+
+    [Fact]
+    public async Task Advance_WithAFrontendToolDeclared_ApprovalStillArrivesThroughTheShim_AndApproveWritesOneRow()
+    {
+        // The page declares set_filter AND receives state snapshots: both must live next to the approval card.
+        await using var host = new Host(new TurnModel((c, t) => WriteScript(c, t)));
+        await host.SeedAsync(aAutoWrites: false);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+        a.ClientTools = PageTools();
+        a.RecoverHiddenApprovals = true;
+
+        var first = await a.SendAsync("write milk");
+        Assert.NotNull(first.Approval);
+        Assert.Empty(await host.RowsAsync());
+
+        var approved = await a.RespondAsync(first.Approval!, approved: true);
+
+        Assert.True(approved.Ok, approved.Error);
+        var row = Assert.Single(await host.RowsAsync());
+        Assert.Equal(UserA, row.UserId);
+    }
+
+    [Fact]
+    public async Task Advance_UIAgentWithState_OverThePagesChain_TakesTheSnapshotIntoItsState_AndSendsItBack()
+    {
+        // The exact chain /agui-chat-advance builds. The snapshot must survive the shim, the trimming client and the markdown client.
+        var model = new TurnModel((c, t) => c == 0 ? UpdateDraft(120, "Groceries", "lunch") : Text("Filled the form."));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var http = host.Factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(UserA));
+        var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        IChatClient client = new MarkdownRichTextChatClient(new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(http, Advance)))));
+
+        UIAgent<Web.Services.AgUi.Draft.DraftState> agent = null!;
+        agent = new UIAgent<Web.Services.AgUi.Draft.DraftState>(client, o =>
+        {
+            o.ChatOptions = new ChatOptions
+            {
+                ConversationId = "tA",
+                RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
+                {
+                    ThreadId = "tA",
+                    State = System.Text.Json.JsonSerializer.SerializeToElement(agent.State.Value, web),
+                },
+            };
+            o.StateMapper = c =>
+            {
+                if (c.Update.RawRepresentation is AGUI.Abstractions.StateSnapshotEvent snap
+                    && System.Text.Json.JsonSerializer.Deserialize<Web.Services.AgUi.Draft.DraftState>(snap.Snapshot, web) is { } state)
+                {
+                    c.SetState(state);
+                }
+            };
+        }, new Web.Services.AgUi.Draft.DraftState());
+        using var _ = agent;
+        using var context = new AgentContext(agent);
+
+        await context.SendMessageAsync("lunch 120 baht", CancellationToken.None);
+
+        var draft = agent.State.Value.Draft;
+        Assert.Equal(120m, draft.Amount);
+        Assert.Equal("Groceries", draft.Category);
+        Assert.Equal("lunch", draft.Note);
+
+        // The user edits the form; the edit goes out with the next request and reaches the model as labelled data.
+        agent.State.Value = new Web.Services.AgUi.Draft.DraftState { Draft = new() { Amount = 150, Category = "Groceries", Note = "lunch" } };
+        await context.SendMessageAsync("what is the amount?", CancellationToken.None);
+        Assert.Contains("\"amount\":150", model.Seen.Last());
     }
 
     [Fact]
