@@ -2,6 +2,7 @@
 @attribute [Authorize]
 @rendermode InteractiveServer
 @implements IDisposable
+@using System.Text.Json
 @using AGUI.Client
 @using FinanceApp.Core
 @using FinanceApp.Core.Abstractions
@@ -9,6 +10,7 @@
 @using FinanceApp.Core.Formatting
 @using FinanceApp.Web.Components.AgUi
 @using FinanceApp.Web.Services.AgUi
+@using FinanceApp.Web.Services.AgUi.Draft
 @using Microsoft.AspNetCore.Components.AI
 @using Microsoft.EntityFrameworkCore
 @using Microsoft.Extensions.AI
@@ -31,6 +33,8 @@
     (set_filter / clear_filter run here in your circuit). When you ask it to add a transaction, the details are filled into the panel's form and the
     approval card asks in the chat: Approve writes it (what the card says, not the form) and the table refreshes; Reject keeps the form so you can press
     Save yourself. With the panel closed you get the plain approval card.
+    The form is also shared state with the agent (endpoint /agui/chat-advance): describe a spending and it drafts the form for you (opening the panel
+    if needed); edit the form and it sees your edits; say "save it" and the approval card asks.
 </MudText>
 
 <MudGrid>
@@ -43,15 +47,15 @@
                 {
                     <MudText Typo="Typo.caption" Color="Color.Warning">Filled by the assistant. Waiting for your answer in the chat.</MudText>
                 }
-                <MudSelect T="Guid?" @bind-Value="_categoryId" Label="Category" Dense="true" Disabled="_formLocked">
+                <MudSelect T="Guid?" @bind-Value="CategoryId" Label="Category" Dense="true" Disabled="_formLocked">
                     @foreach (var c in _categories)
                     {
                         <MudSelectItem Value="@((Guid?)c.Id)">@c.Name</MudSelectItem>
                     }
                 </MudSelect>
-                <MudNumericField T="decimal" @bind-Value="_amount" Label="Amount" Min="0.01m" Format="F2" Dense="true" Disabled="_formLocked" />
+                <MudNumericField T="decimal" @bind-Value="Amount" Label="Amount" Min="0.01m" Format="F2" Dense="true" Disabled="_formLocked" />
                 <MudDatePicker @bind-Date="_occurredOn" Label="Date" Disabled="_formLocked" />
-                <MudTextField T="string" @bind-Value="_description" Label="Description" Dense="true" Disabled="_formLocked" />
+                <MudTextField T="string" @bind-Value="Description" Label="Description" Dense="true" Disabled="_formLocked" />
                 <MudButton Variant="Variant.Filled" Color="Color.Primary" Size="Size.Small" Class="mt-2" Disabled="_formLocked" OnClick="SaveAsync">Save</MudButton>
             </MudPaper>
 
@@ -129,7 +133,8 @@
     private readonly RejectedCallGuard _guard = new();
     private readonly HashSet<string> _autoRejected = [];
     private NewMessagesOnlyChatClient _trim = default!;
-    private UIAgent _agent = default!;
+    private UIAgent<DraftState> _agent = default!;
+    private IDisposable? _stateSub;
     private HttpClient? _http;
     private string _thread = "";
     private IReadOnlyList<ISkillCardAdapter> _cardAdapters = [];
@@ -150,6 +155,45 @@
     private decimal _amount;
     private DateTime? _occurredOn = DateTime.Today;
     private string? _description;
+
+    // The form is the shared state: every edit the user makes goes into the agent's state (it travels with the next request, and the
+    // server hands it to the model as labelled data), and a draft the agent makes (update_draft) is applied to the form.
+    private Guid? CategoryId { get => _categoryId; set { _categoryId = value; PushState(); } }
+    private decimal Amount { get => _amount; set { _amount = value; PushState(); } }
+    private string? Description { get => _description; set { _description = value; PushState(); } }
+
+    private string CategoryName() => _categories.FirstOrDefault(c => c.Id == _categoryId)?.Name ?? "";
+
+    private void PushState()
+    {
+        if (_panelOpen)
+        {
+            _agent.State.Value = new DraftState { Draft = new ClientDraft { Amount = _amount, Category = CategoryName(), Note = _description ?? "" } };
+        }
+    }
+
+    // The agent drafted a transaction (update_draft). Applied to the form, opening the panel if it was closed so the draft can be seen.
+    // Ignored while the form waits for an approval (it is read-only then) and when the state is just the user's own edit coming back.
+    private async Task OnStateChanged()
+    {
+        var draft = _agent.State.Value.Draft;
+        var note = string.IsNullOrEmpty(draft.Note) ? null : draft.Note;
+        if (_formLocked
+            || (draft.Amount == _amount && string.Equals(draft.Category, CategoryName(), StringComparison.OrdinalIgnoreCase) && note == _description))
+        {
+            return;
+        }
+
+        if (!_panelOpen)
+        {
+            await SetPanelOpen(true);
+        }
+
+        _amount = draft.Amount;
+        _description = note;
+        _categoryId = _categories.FirstOrDefault(c => string.Equals(c.Name, draft.Category, StringComparison.OrdinalIgnoreCase))?.Id;
+        StateHasChanged();
+    }
 
     // The call the form was filled for. While it waits for the user's answer the form is read-only: Approve writes the call the
     // server held back, so a form edited in the meantime would look like part of the approval when it is not.
@@ -224,6 +268,7 @@
         _amount = 0;
         _occurredOn = DateTime.Today;
         _description = null;
+        PushState();
     }
 
     // ---- what the approval card and its result do to the panel ----
@@ -250,6 +295,7 @@
             _description = draft.Description;
             _occurredOn = (draft.OccurredOn ?? DateOnly.FromDateTime(DateTime.Today)).ToDateTime(TimeOnly.MinValue);
             _categoryId = _categories.FirstOrDefault(c => string.Equals(c.Name, draft.CategoryName, StringComparison.OrdinalIgnoreCase))?.Id;
+            PushState();
             StateHasChanged();
         }
         else if (status == ApprovalStatus.Rejected && callId is not null && callId == _pendingCallId)
@@ -343,7 +389,7 @@
         // into an approval request (docs/AGUI_Migration_Progress.md). The server keeps this conversation (per-user session store),
         // so the client sends only the new messages.
         _trim = new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
-            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()))));
+            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat-advance").ToString()))));
         // Markdown in the model's text becomes structured rich text, which ChatPage renders itself (user messages on
         // the right, assistant on the left, theme-aware tables/lists/code) - so this page has no text renderer of its own.
         IChatClient client = new MarkdownRichTextChatClient(_trim);
@@ -360,14 +406,35 @@
             "Remove the category filter so the Transactions panel shows all transactions.");
 
         // The skill calls that have a card (one ISkillCardAdapter per skill, registered in DI) become SkillCardBlocks.
-        _agent = new UIAgent(client, options =>
+        // The form is shared state: it goes out with each request while the panel is open (the server hands it to the model as labelled
+        // data), and the agent's update_draft comes back as a STATE_SNAPSHOT. UIAgent<T> does not send its state by itself.
+        _agent = new UIAgent<DraftState>(client, options =>
         {
-            options.ChatOptions = new ChatOptions { ConversationId = thread };
+            options.ChatOptions = new ChatOptions
+            {
+                ConversationId = thread,
+                RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
+                {
+                    ThreadId = thread,
+                    State = _panelOpen ? JsonSerializer.SerializeToElement(_agent.State.Value, StateJson) : JsonSerializer.SerializeToElement<object?>(null),
+                },
+            };
             options.AddBlockHandler(new SkillCardHandler(_cardAdapters));
             options.RegisterUIAction(setFilter);
             options.RegisterUIAction(clearFilter);
-        });
+            options.StateMapper = c =>
+            {
+                if (c.Update.RawRepresentation is AGUI.Abstractions.StateSnapshotEvent snap
+                    && snap.Snapshot.Deserialize<DraftState>(StateJson) is { } state)
+                {
+                    c.SetState(state);
+                }
+            };
+        }, new DraftState());
+        _stateSub = _agent.State.OnChanged(() => InvokeAsync(OnStateChanged));
     }
+
+    private static readonly JsonSerializerOptions StateJson = new(JsonSerializerDefaults.Web);
 
     // What the user chose on each card, set the moment they click so the buttons go away at once (the block's own Status
     // follows a moment later). Only the first answer counts, so a second click is impossible.
@@ -432,6 +499,7 @@
 
     private void TearDown()
     {
+        _stateSub?.Dispose();
         _agent?.Dispose();
         _http?.Dispose();
     }
