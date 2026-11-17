@@ -71,8 +71,22 @@ public sealed class AgUiChatTests
                 : step(results, text);
         }
 
+        /// <summary>What the vision call made by the read_receipt tool (a non-streaming call with an image) answers. Null: that call is not expected.</summary>
+        public string? VisionJson { get; init; }
+
+        /// <summary>One entry per vision call: true when it carried an image.</summary>
+        public ConcurrentQueue<bool> VisionCalls { get; } = new();
+
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
+        {
+            if (VisionJson is null)
+            {
+                throw new NotSupportedException();
+            }
+
+            VisionCalls.Enqueue(messages.Any(m => m.Contents.OfType<DataContent>().Any()));
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, VisionJson)));
+        }
 
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
@@ -119,6 +133,7 @@ public sealed class AgUiChatTests
                 builder.UseSetting("ConnectionStrings:Finance", "Host=unused;Database=unused;Username=unused;Password=unused");
                 builder.UseSetting("AUTO_MIGRATE", "false");
                 builder.UseSetting("AgUi:SigningKey", AgUiKey);
+                builder.UseSetting("AI:SUPPORTS_VISION", "true");   // the read_receipt tool's vision path (the fake model answers it)
                 builder.ConfigureTestServices(services =>
                 {
                     var stale = services.Where(d => d.ServiceType.IsGenericType
@@ -161,6 +176,32 @@ public sealed class AgUiChatTests
             using var scope = Factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
             return await db.Transactions.IgnoreQueryFilters().ToListAsync();
+        }
+
+        public async Task<Guid> SeedReceiptAsync(Guid user)
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            var receipt = new Receipt { Id = Guid.NewGuid(), UserId = user, ImageBytes = [1, 2, 3], ContentType = "image/jpeg", UploadedAtUtc = DateTime.UtcNow };
+            db.Receipts.Add(receipt);
+            await db.SaveChangesAsync();
+            return receipt.Id;
+        }
+
+        public async Task<List<Receipt>> ReceiptsAsync()
+        {
+            using var scope = Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FinanceDbContext>();
+            return await db.Receipts.IgnoreQueryFilters().AsNoTracking().ToListAsync();
+        }
+
+        /// <summary>What the page does on Accept: record the reviewed values as this user (a context bound to the user, like the page's own).</summary>
+        public async Task<FinanceApp.Skills.ReceiptOcr.ReceiptCommitResult> CommitReceiptAsync(Guid user, Guid receiptId, FinanceApp.Skills.ReceiptOcr.ReceiptProposal fields)
+        {
+            using var scope = Factory.Services.CreateScope();
+            var options = scope.ServiceProvider.GetRequiredService<DbContextOptions<FinanceDbContext>>();
+            await using var db = new FinanceDbContext(options, new FixedCurrentUserAccessor(user));
+            return await FinanceApp.Skills.ReceiptOcr.ReceiptCommit.CommitAsync(db, user, receiptId, fields);
         }
 
         public async Task SeedTransactionAsync(Guid user, string description)
@@ -869,6 +910,107 @@ public sealed class AgUiChatTests
     }
 
     [Fact]
+    public async Task SpikeA_ServerToolCall_ReachesTheStateMapper_AndWhatSetPredictiveStateDoes()
+    {
+        // Exploratory (observations are written to a scratch file; the assertions only check that the run completed).
+        var log = new List<string>();
+        var model = new TurnModel((c, t) => c == 0 ? UpdateDraft(120, "Groceries", "lunch") : Text("Filled the form."));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var http = host.Factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(UserA));
+        IChatClient client = new MarkdownRichTextChatClient(new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(http, Advance)))));
+
+        UIAgent<Web.Services.AgUi.Draft.DraftState> agent = null!;
+        agent = new UIAgent<Web.Services.AgUi.Draft.DraftState>(client, o =>
+        {
+            o.ChatOptions = new ChatOptions { ConversationId = "tA" };
+            o.StateMapper = c =>
+            {
+                var contents = string.Join(",", c.Update.Contents.Select(x =>
+                    x.GetType().Name + (x is FunctionCallContent fc ? ":" + fc.Name : "")));
+                log.Add($"mapper raw={c.Update.RawRepresentation?.GetType().Name} contents=[{contents}]");
+                if (c.Update.Contents.OfType<FunctionCallContent>().Any(f => f.Name == "update_draft"))
+                {
+                    c.SetPredictiveState(new Web.Services.AgUi.Draft.DraftState { Draft = new() { Amount = 999, Category = "Predicted", Note = "p" } });
+                    log.Add("SetPredictiveState called");
+                }
+            };
+        }, new Web.Services.AgUi.Draft.DraftState());
+        using var _ = agent;
+        using var sub = agent.State.OnChanged(() =>
+            log.Add($"changed amount={agent.State.Value.Draft.Amount} category={agent.State.Value.Draft.Category} pending={agent.State.HasPendingPredictiveState}"));
+        using var context = new AgentContext(agent);
+
+        await context.SendMessageAsync("lunch 120 baht", CancellationToken.None);
+
+        // Measured: a server tool's call reaches the mapper, so it can set predictive state; the proposal shows while the run goes on,
+        // but a run with nothing holding it open ends at once and the unresolved proposal is rolled back (the user never had time to decide).
+        Assert.Contains(log, l => l.Contains("contents=[FunctionCallContent:update_draft]"));
+        Assert.Contains(log, l => l.StartsWith("changed amount=999", StringComparison.Ordinal) && l.EndsWith("pending=True", StringComparison.Ordinal));
+        Assert.False(agent.State.HasPendingPredictiveState);
+        Assert.Equal(0m, agent.State.Value.Draft.Amount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SpikeA2_APredictiveProposal_StaysPendingWhileAFrontendActionHoldsTheRun_ThenAcceptOrRejectDecidesIt(bool accept)
+    {
+        // update_draft (server tool) gives the proposal; await_review is a frontend action that keeps the run open until the page decides.
+        var model = new TurnModel((c, t) => c switch
+        {
+            0 => UpdateDraft(120, "Groceries", "lunch"),
+            1 => Call("await_review", []),
+            _ => Text("Done."),
+        });
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        using var http = host.Factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(UserA));
+        IChatClient client = new MarkdownRichTextChatClient(new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(http, Advance)))));
+        var awaitReview = AIFunctionFactory.Create(() => accept ? "accepted" : "rejected", "await_review", "Wait for the user to review the proposal.");
+
+        UIAgent<Web.Services.AgUi.Draft.DraftState> agent = null!;
+        agent = new UIAgent<Web.Services.AgUi.Draft.DraftState>(client, o =>
+        {
+            o.ChatOptions = new ChatOptions { ConversationId = "tA" };
+            o.RegisterUIAction(awaitReview);
+            o.StateMapper = c =>
+            {
+                if (c.Update.Contents.OfType<FunctionCallContent>().Any(f => f.Name == "update_draft"))
+                {
+                    c.SetPredictiveState(new Web.Services.AgUi.Draft.DraftState { Draft = new() { Amount = 120, Category = "Groceries", Note = "lunch" } });
+                }
+            };
+        }, new Web.Services.AgUi.Draft.DraftState { Draft = new() { Amount = 5, Category = "Mine", Note = "typed" } });
+        using var _ = agent;
+        using var context = new AgentContext(agent);
+
+        var sending = context.SendMessageAsync("lunch 120 baht", CancellationToken.None);
+        var action = await WaitForBlock<UIActionBlock>(context);
+        Assert.NotNull(action);
+        await Task.Delay(300);
+
+        // Measured: while the page has not decided, the run is still open and the proposal is pending (shown, not committed).
+        Assert.False(sending.IsCompleted);
+        Assert.True(agent.State.HasPendingPredictiveState);
+        Assert.Equal(120m, agent.State.Value.Draft.Amount);
+
+        if (accept) { agent.State.AcceptPredictiveState(); } else { agent.State.RejectPredictiveState(); }
+        await action.InvokeAsync(CancellationToken.None);
+        Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(TimeSpan.FromSeconds(15))));
+        await sending;
+
+        Assert.False(agent.State.HasPendingPredictiveState);
+        // Accept keeps the proposal; Reject gives back exactly what the user had typed before it.
+        Assert.Equal(accept ? 120m : 5m, agent.State.Value.Draft.Amount);
+        Assert.Equal(accept ? "Groceries" : "Mine", agent.State.Value.Draft.Category);
+    }
+
+    [Fact]
     public async Task Write_Rejected_WritesNothing_AndTheThreadStillWorks()
     {
         var model = new TurnModel((c, t) => WriteScript(c, t));
@@ -1403,6 +1545,285 @@ public sealed class AgUiChatTests
         var row = Assert.Single(await host.RowsAsync());
         Assert.Equal(41m, row.Amount);
         Assert.Equal(DateOnly.FromDateTime(DateTime.Now), row.OccurredOn);   // no date given => today
+    }
+
+    // ---------------- /agui/chat-advance: the Receipts panel (read_receipt -> a proposal the user reviews; the page records it) ----------------
+
+    private const string StarbucksJson = """{"vendor":"Starbucks","amount":4.5,"date":"2026-08-01","category":"Dining","currency":"usd"}""";
+
+    private static ChatResponseUpdate ReadReceipt() => Call("read_receipt", []);
+
+    [Fact]
+    public async Task Receipt_Read_ProposesTheSelectedReceipt_AndSavesNothing()
+    {
+        var model = new TurnModel((c, t) => c == 0 ? ReadReceipt() : Text("Please review it.")) { VisionJson = StarbucksJson };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        var receiptId = await host.SeedReceiptAsync(UserA);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+        a.State = new { receipt = new { selectedId = receiptId } };
+
+        var turn = await a.SendAsync("read my receipt");
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Contains("Starbucks", turn.Results);
+        Assert.Contains("4.5", turn.Results);
+        Assert.Equal([true], model.VisionCalls.ToList());                    // one vision call, and it carried the image
+        Assert.Empty(await host.RowsAsync());                                // nothing recorded: the user has not reviewed it yet
+        Assert.Equal(ReceiptOcrStatus.Pending, Assert.Single(await host.ReceiptsAsync()).OcrStatus);
+    }
+
+    [Fact]
+    public async Task Receipt_AnotherUsersReceiptSelected_IsNotFound_AndTheVisionModelIsNeverCalled()
+    {
+        var model = new TurnModel((c, t) => c == 0 ? ReadReceipt() : Text("done")) { VisionJson = StarbucksJson };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        var bsReceipt = await host.SeedReceiptAsync(UserB);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+        a.State = new { receipt = new { selectedId = bsReceipt } };       // A forges a selection of B's receipt
+
+        var turn = await a.SendAsync("read my receipt");
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Contains("Receipt not found.", turn.Results);
+        Assert.DoesNotContain("Starbucks", turn.Results);
+        Assert.Empty(model.VisionCalls);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("not-a-guid")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    public async Task Receipt_WithNoUsableSelection_SaysSo_AndTheVisionModelIsNeverCalled(string? selected)
+    {
+        var model = new TurnModel((c, t) => c == 0 ? ReadReceipt() : Text("done")) { VisionJson = StarbucksJson };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        await host.SeedReceiptAsync(UserA);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+        a.State = new { receipt = new { selectedId = selected } };
+
+        var turn = await a.SendAsync("read my receipt");
+
+        Assert.True(turn.Ok, turn.Error);
+        Assert.Contains("has not selected a receipt", turn.Results);
+        Assert.Empty(model.VisionCalls);
+    }
+
+    [Fact]
+    public async Task Receipt_TheModelOnlyLearnsThatAReceiptIsSelected_NeverItsId()
+    {
+        var model = new TurnModel((c, t) => Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        var receiptId = await host.SeedReceiptAsync(UserA);
+        using var a = host.Session(UserA, "tA");
+        a.Endpoint = Advance;
+        a.State = new { receipt = new { selectedId = receiptId } };
+
+        await a.SendAsync("hello");
+
+        var seen = model.Seen.Last();
+        Assert.Contains("\"receiptSelected\":true", seen);
+        Assert.DoesNotContain(receiptId.ToString(), seen);
+        Assert.DoesNotContain(receiptId.ToString("N"), seen);
+    }
+
+    [Fact]
+    public async Task Receipt_ReadReceiptIsOnlyOfferedOnAdvance()
+    {
+        var model = new TurnModel((c, t) => Text("ok"));
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+
+        using (var advance = host.Session(UserA, "t1")) { advance.Endpoint = Advance; await advance.SendAsync("hi"); }
+        using (var plain = host.Session(UserA, "t2")) { await plain.SendAsync("hi"); }
+        using (var checklist = host.Session(UserA, "t3")) { checklist.Endpoint = ChecklistPath; await checklist.SendAsync("hi"); }
+
+        var offered = model.OfferedTools.ToList();
+        Assert.Contains("read_receipt", offered[0]);
+        Assert.DoesNotContain("read_receipt", offered[1]);
+        Assert.DoesNotContain("read_receipt", offered[2]);
+    }
+
+    [Fact]
+    public void ReceiptProposalTracker_TurnsTheResultOfAReadReceiptCallIntoAProposal_AndIgnoresEverythingElse()
+    {
+        var tracker = new FinanceApp.Web.Services.AgUi.ReceiptReview.ReceiptProposalTracker();
+        var payload = System.Text.Json.JsonDocument.Parse(
+            """{"receipt":{"vendor":"Starbucks\u0000","amount":4.5,"date":"2026-08-01","category":"Dining","currency":"USD","note":""},"error":null}""").RootElement.Clone();
+
+        // A result of some OTHER call, or one that arrives before its call was seen, is not a proposal.
+        Assert.Null(tracker.Observe([new FunctionResultContent("zzz", payload)]));
+        Assert.Null(tracker.Observe([new FunctionCallContent("c1", "set_filter")]));
+        Assert.Null(tracker.Observe([new FunctionResultContent("c1", payload)]));
+
+        Assert.Null(tracker.Observe([new FunctionCallContent("c2", "read_receipt")]));
+        var seen = tracker.Observe([new FunctionResultContent("c2", payload)]);
+
+        Assert.NotNull(seen);
+        Assert.Equal("Starbucks", seen.Value.Proposal!.Vendor);        // control characters are stripped
+        Assert.Equal(4.5m, seen.Value.Proposal.Amount);
+        Assert.Null(seen.Value.Error);
+        Assert.Null(tracker.Observe([new FunctionResultContent("c2", payload)]));   // a call id is used once
+    }
+
+    [Theory]
+    [InlineData("""{"receipt":null,"error":"Receipt not found."}""", "Receipt not found.")]
+    [InlineData("""{"receipt":{"vendor":"x","amount":0},"error":null}""", "The receipt could not be read.")]
+    [InlineData("""not json at all""", "The receipt could not be read.")]
+    public void ReceiptProposalTracker_AResultWithoutAUsableReceipt_BecomesAnError_NotAnException(string json, string error)
+    {
+        var tracker = new FinanceApp.Web.Services.AgUi.ReceiptReview.ReceiptProposalTracker();
+        tracker.Observe([new FunctionCallContent("c1", "read_receipt")]);
+
+        var seen = tracker.Observe([new FunctionResultContent("c1", json)]);   // a plain string, as some stacks hand results over
+
+        Assert.NotNull(seen);
+        Assert.Null(seen.Value.Proposal);
+        Assert.Equal(error, seen.Value.Error);
+    }
+
+    /// <summary>The page's own chain, with the receipt state mapping and the review action a page declares.</summary>
+    private static (UIAgent<Web.Services.AgUi.Draft.DraftState> Agent, TaskCompletionSource<string> Decision, HttpClient Http) ReceiptAgent(
+        Host host, Guid user, Guid selected)
+    {
+        var http = host.Factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Mint(user));
+        IChatClient client = new MarkdownRichTextChatClient(new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(http, Advance)))));
+        var web = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var decision = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = AIFunctionFactory.Create(async () => await decision.Task, "await_receipt_review", "Wait for the user to review the receipt.");
+        var tracker = new FinanceApp.Web.Services.AgUi.ReceiptReview.ReceiptProposalTracker();
+
+        UIAgent<Web.Services.AgUi.Draft.DraftState> agent = null!;
+        agent = new UIAgent<Web.Services.AgUi.Draft.DraftState>(client, o =>
+        {
+            o.ChatOptions = new ChatOptions
+            {
+                ConversationId = "tA",
+                RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
+                {
+                    ThreadId = "tA",
+                    State = System.Text.Json.JsonSerializer.SerializeToElement(agent.State.Value, web),
+                },
+            };
+            o.RegisterUIAction(review);
+            o.StateMapper = c =>
+            {
+                if (tracker.Observe(c.Update.Contents) is { Proposal: { } proposal })
+                {
+                    // Shown, not committed: it stays pending while the review action holds the run open.
+                    c.SetPredictiveState(new Web.Services.AgUi.Draft.DraftState
+                    {
+                        Draft = agent.State.Value.Draft,
+                        Receipt = new() { SelectedId = agent.State.Value.Receipt.SelectedId, Proposal = proposal },
+                    });
+                }
+            };
+        }, new Web.Services.AgUi.Draft.DraftState { Receipt = new() { SelectedId = selected } });
+        return (agent, decision, http);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Receipt_TheProposalWaitsForTheUser_AcceptRecordsTheEditedValuesOnce_RejectRecordsNothing(bool accept)
+    {
+        var model = new TurnModel((c, t) => c switch
+        {
+            0 => ReadReceipt(),
+            1 => Call("await_receipt_review", []),
+            _ => Text("Done."),
+        }) { VisionJson = StarbucksJson };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        var receiptId = await host.SeedReceiptAsync(UserA);
+        var (agent, decision, http) = ReceiptAgent(host, UserA, receiptId);
+        using var _1 = http;
+        using var _2 = agent;
+        using var context = new AgentContext(agent);
+
+        var sending = context.SendMessageAsync("read my receipt", CancellationToken.None);
+        var action = await WaitForBlock<UIActionBlock>(context);
+        Assert.NotNull(action);
+        Assert.Equal("await_receipt_review", action.ToolName);
+        var invoking = action.InvokeAsync(CancellationToken.None);       // what the page's AutoInvokeAction does: it now waits for the user
+        await Task.Delay(300);
+
+        // While the user has not decided: the proposal is on show, pending, and nothing is recorded.
+        Assert.False(sending.IsCompleted);
+        Assert.True(agent.State.HasPendingPredictiveState);
+        Assert.Equal("Starbucks", agent.State.Value.Receipt.Proposal!.Vendor);
+        Assert.Empty(await host.RowsAsync());
+
+        if (accept)
+        {
+            // The user edits the amount, then accepts: the page records THEIR values.
+            var edited = agent.State.Value.Receipt.Proposal;
+            edited.Amount = 9.75m;
+            var saved = await host.CommitReceiptAsync(UserA, receiptId, edited);
+            Assert.Null(saved.Error);
+            agent.State.AcceptPredictiveState();
+            decision.SetResult("accepted");
+        }
+        else
+        {
+            agent.State.RejectPredictiveState();
+            decision.SetResult("rejected");
+        }
+
+        await invoking;
+        Assert.Same(sending, await Task.WhenAny(sending, Task.Delay(TimeSpan.FromSeconds(15))));
+        await sending;
+
+        Assert.False(agent.State.HasPendingPredictiveState);
+        var rows = await host.RowsAsync();
+        var receipt = Assert.Single(await host.ReceiptsAsync());
+        if (accept)
+        {
+            var row = Assert.Single(rows);
+            Assert.Equal(UserA, row.UserId);
+            Assert.Equal(9.75m, row.Amount);
+            Assert.Equal(receiptId, row.ReceiptId);
+            Assert.Equal(ReceiptOcrStatus.Succeeded, receipt.OcrStatus);
+            Assert.Equal("Starbucks", agent.State.Value.Receipt.Proposal!.Vendor);
+        }
+        else
+        {
+            Assert.Empty(rows);
+            Assert.Equal(ReceiptOcrStatus.Pending, receipt.OcrStatus);
+            Assert.Null(agent.State.Value.Receipt.Proposal);                  // rolled back to what the page had
+            Assert.Equal(receiptId, agent.State.Value.Receipt.SelectedId);    // the selection is still there
+        }
+    }
+
+    [Fact]
+    public async Task Receipt_IfTheAssistantNeverWaitsForTheUser_TheProposalIsRolledBack_AndNothingIsRecorded()
+    {
+        // The model forgot await_receipt_review: the run ends and the unreviewed proposal is rolled back, so the page can tell the user.
+        var model = new TurnModel((c, t) => c == 0 ? ReadReceipt() : Text("Here it is.")) { VisionJson = StarbucksJson };
+        await using var host = new Host(model);
+        await host.SeedAsync(aAutoWrites: false);
+        var receiptId = await host.SeedReceiptAsync(UserA);
+        var (agent, _, http) = ReceiptAgent(host, UserA, receiptId);
+        using var _1 = http;
+        using var _2 = agent;
+        var shown = false;
+        using var sub = agent.State.OnChanged(() => shown |= agent.State.HasPendingPredictiveState);
+        using var context = new AgentContext(agent);
+
+        await context.SendMessageAsync("read my receipt", CancellationToken.None);
+
+        Assert.True(shown);                                                    // it was on screen for a moment
+        Assert.False(agent.State.HasPendingPredictiveState);
+        Assert.Null(agent.State.Value.Receipt.Proposal);                       // and then gone: the page must say so
+        Assert.Empty(await host.RowsAsync());
     }
 
     // ---------------- /agui/checklist: the monthly checklist (start_checklist -> STATE_SNAPSHOT, set_checklist_step -> STATE_DELTA) ----------------
