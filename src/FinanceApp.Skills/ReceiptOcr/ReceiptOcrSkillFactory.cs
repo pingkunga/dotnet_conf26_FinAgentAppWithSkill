@@ -152,33 +152,9 @@ public static class ReceiptOcrSkillFactory
             return $"Couldn't extract a usable amount from this receipt. Raw AI response: {rawResponse}";
         }
 
-        var category = await FindCategoryAsync(db, extracted.Category)
-            ?? await db.Categories.FirstAsync(c => c.Id == SeedData.OtherCategoryId);
-
-
-        // grounding the AI's guess in the user's own history is a deliberate design choice
-        string? historyNote = null;
-        if (extracted.Vendor is { Length: > 0 } vendor)
-        {
-            var (historicalCategory, matchCount) = await FindVendorHistoryCategoryAsync(db, userId, vendor);
-            if (historicalCategory is not null && historicalCategory.Id != category.Id)
-            {
-                historyNote = $" (based on {matchCount} prior transaction(s) at this vendor, overriding the AI's initial guess of '{extracted.Category ?? "(none)"}')";
-                category = historicalCategory;
-            }
-        }
+        var (category, historyNote, currency, preferredCurrency) = await ResolveAsync(db, userId, extracted);
 
         receipt.ExtractedCategoryId = category.Id;
-
-        // OCR detects the receipt's own currency where it can (never guessed at 1:1/converted — same
-        // graceful-degradation principle as BudgetAllocationSummary.ConversionIncomplete: an unrecognized
-        // or hallucinated code falls back to the user's PreferredCurrency rather than being trusted as-is).
-        var preferredCurrency = await GetPreferredCurrencyAsync(db, userId);
-        var normalizedDetected = extracted.Currency?.Trim().ToUpperInvariant();
-        var currency = normalizedDetected is not null && CurrencyFormatter.SupportedCurrencies.Contains(normalizedDetected)
-            ? normalizedDetected
-            : preferredCurrency;
-
         receipt.ExtractedCurrency = currency;
 
         var transaction = new Transaction
@@ -210,13 +186,47 @@ public static class ReceiptOcrSkillFactory
     }
 
     /// <summary>
+    /// Turns what the model read into the category and currency that will be recorded. Shared by <c>extract_receipt</c> (which records at once)
+    /// and <see cref="ReceiptReader"/> (which only proposes), so both decide the same way.
+    /// </summary>
+    internal static async Task<(Category Category, string? HistoryNote, string Currency, string PreferredCurrency)> ResolveAsync(
+        FinanceDbContext db, Guid userId, ExtractedFields extracted)
+    {
+        var category = await FindCategoryAsync(db, extracted.Category)
+            ?? await db.Categories.FirstAsync(c => c.Id == SeedData.OtherCategoryId);
+
+        // grounding the AI's guess in the user's own history is a deliberate design choice
+        string? historyNote = null;
+        if (extracted.Vendor is { Length: > 0 } vendor)
+        {
+            var (historicalCategory, matchCount) = await FindVendorHistoryCategoryAsync(db, userId, vendor);
+            if (historicalCategory is not null && historicalCategory.Id != category.Id)
+            {
+                historyNote = $" (based on {matchCount} prior transaction(s) at this vendor, overriding the AI's initial guess of '{extracted.Category ?? "(none)"}')";
+                category = historicalCategory;
+            }
+        }
+
+        // OCR detects the receipt's own currency where it can (never guessed at 1:1/converted — same
+        // graceful-degradation principle as BudgetAllocationSummary.ConversionIncomplete: an unrecognized
+        // or hallucinated code falls back to the user's PreferredCurrency rather than being trusted as-is).
+        var preferredCurrency = await GetPreferredCurrencyAsync(db, userId);
+        var normalizedDetected = extracted.Currency?.Trim().ToUpperInvariant();
+        var currency = normalizedDetected is not null && CurrencyFormatter.SupportedCurrencies.Contains(normalizedDetected)
+            ? normalizedDetected
+            : preferredCurrency;
+
+        return (category, historyNote, currency, preferredCurrency);
+    }
+
+    /// <summary>
     /// Finds the most common category among the user's past transactions whose description contains
     /// <paramref name="vendor"/> (case-insensitive substring — deliberately <c>.ToLower().Contains(...)</c>,
     /// not <c>EF.Functions.ILike</c>, which is Npgsql-only and would throw against this project's InMemory-
     /// backed unit tests). Requires at least 2 matches before returning a category at all, so a single past
     /// mis-categorization can't override anything.
     /// </summary>
-    private static async Task<(Category? Category, int Count)> FindVendorHistoryCategoryAsync(
+    internal static async Task<(Category? Category, int Count)> FindVendorHistoryCategoryAsync(
         FinanceDbContext db, Guid userId, string vendor)
     {
         var vendorLower = vendor.ToLower();
@@ -237,7 +247,7 @@ public static class ReceiptOcrSkillFactory
         return (category, grouped.Count);
     }
 
-    private const string ExtractionPrompt = """
+    internal const string ExtractionPrompt = """
         Look at this receipt image and extract these fields as a single JSON object and nothing else — no
         markdown, no explanation:
         {"vendor": string or null, "amount": number or null, "date": "YYYY-MM-DD" or null, "category": string or null, "currency": string or null}
@@ -254,19 +264,19 @@ public static class ReceiptOcrSkillFactory
     /// <paramref name="userId"/>, because the real <see cref="ICurrentUserAccessor"/> has nothing to derive
     /// a user from outside an HTTP/circuit context.
     /// </summary>
-    private static FinanceDbContext CreateDbContext(IServiceProvider scopedProvider, Guid userId)
+    internal static FinanceDbContext CreateDbContext(IServiceProvider scopedProvider, Guid userId)
     {
         var options = scopedProvider.GetRequiredService<DbContextOptions<FinanceDbContext>>();
         return new FinanceDbContext(options, new FixedCurrentUserAccessor(userId));
     }
 
-    private static async Task<string> GetPreferredCurrencyAsync(FinanceDbContext db, Guid userId)
+    internal static async Task<string> GetPreferredCurrencyAsync(FinanceDbContext db, Guid userId)
     {
         var user = await db.Users.FindAsync(userId);
         return user?.PreferredCurrency ?? "USD";
     }
 
-    private static async Task<Category?> FindCategoryAsync(FinanceDbContext db, string? categoryName) =>
+    internal static async Task<Category?> FindCategoryAsync(FinanceDbContext db, string? categoryName) =>
         string.IsNullOrWhiteSpace(categoryName)
             ? null
             : await db.Categories.FirstOrDefaultAsync(c => c.Name.ToLower() == categoryName.ToLower());
@@ -278,7 +288,7 @@ public static class ReceiptOcrSkillFactory
     /// left null rather than throwing, so an imperfect OCR result degrades to "partially extracted", not
     /// a skill-script exception.
     /// </summary>
-    private static ExtractedFields? TryParseExtraction(string rawResponse)
+    internal static ExtractedFields? TryParseExtraction(string rawResponse)
     {
         var start = rawResponse.IndexOf('{');
         var end = rawResponse.LastIndexOf('}');
@@ -321,5 +331,5 @@ public static class ReceiptOcrSkillFactory
         }
     }
 
-    private sealed record ExtractedFields(string? Vendor, decimal? Amount, DateOnly? Date, string? Category, string? Currency);
+    internal sealed record ExtractedFields(string? Vendor, decimal? Amount, DateOnly? Date, string? Category, string? Currency);
 }
