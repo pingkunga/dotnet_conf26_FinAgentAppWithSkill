@@ -1,0 +1,307 @@
+@implements IDisposable
+@using FinanceApp.Core
+@using FinanceApp.Core.Abstractions
+@using FinanceApp.Core.Entities
+@using FinanceApp.Core.Formatting
+@using FinanceApp.Skills.ReceiptOcr
+@using FinanceApp.Web.Services.AgUi.Draft
+@using FinanceApp.Web.Services.AgUi.ReceiptReview
+@using Microsoft.AspNetCore.Components.AI
+@using Microsoft.EntityFrameworkCore
+@inject FinanceDbContext Db
+@inject ICurrentUserAccessor CurrentUser
+@inject ISnackbar Snackbar
+
+@* The Receipts panel of /agui-chat-advance, separate from the Transactions panel. The user picks a receipt; when the assistant reads it, what
+   it read arrives as a PREDICTIVE proposal: shown here, editable, not recorded. Accept records the user's values (ReceiptCommit, as the
+   signed-in user); Reject gives the state back as it was. The assistant has no write path here at all. *@
+<MudPaper Class="pa-3 mb-3" Elevation="3">
+    <MudText Typo="Typo.subtitle1">Receipts</MudText>
+    <MudText Typo="Typo.caption">
+        Pick a receipt that is waiting, then ask the assistant to read it. You check and edit what it read before anything is recorded.
+        Upload one here (JPEG, PNG, WebP or GIF, up to @(ReceiptUploads.MaxBytes / 1024 / 1024) MB) or on <MudLink Href="/Receipts">Receipts</MudLink>.
+    </MudText>
+    @* accept is only a hint for the file picker: the server side check (ReceiptUploads) looks at the file's own bytes. *@
+    <InputFile OnChange="OnFileSelectedAsync" accept="image/*" disabled="@(_uploading || Agent.State.HasPendingPredictiveState)" class="mt-2" />
+    @if (_uploading)
+    {
+        <MudProgressLinear Indeterminate="true" Size="Size.Small" Class="my-1" />
+    }
+
+    @if (_receipts.Count == 0)
+    {
+        <MudText Typo="Typo.caption" Class="d-block mt-1">No receipts are waiting to be read.</MudText>
+    }
+    else
+    {
+        @foreach (var r in _receipts)
+        {
+            <div class="d-flex align-center my-1">
+                <MudButton Size="Size.Small" Color="Color.Primary" Variant="@(r.Id == SelectedId ? Variant.Filled : Variant.Outlined)"
+                           Disabled="@(Agent.State.HasPendingPredictiveState)" OnClick="@(() => Select(r.Id))">
+                    @(r.Id == SelectedId ? "Selected" : "Select")
+                </MudButton>
+                <MudText Typo="Typo.caption" Class="ml-2">@r.UploadedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") · @r.ContentType · @(r.Bytes / 1024) KB</MudText>
+            </div>
+        }
+    }
+
+    @if (_preview is not null)
+    {
+        <img src="@_preview" alt="Selected receipt" style="max-width:100%;max-height:220px;object-fit:contain" class="mt-2" />
+    }
+
+    @if (Proposal is not null && _edit is not null)
+    {
+        <MudDivider Class="my-3" />
+        <MudText Typo="Typo.subtitle2">@(Gate.IsWaiting ? "Review what the assistant read" : "The assistant read the receipt. Waiting for it to ask for your review...")</MudText>
+        <MudTextField T="string" @bind-Value="_edit.Vendor" Label="Vendor" MaxLength="@ReceiptCommit.MaxVendorChars" />
+        <MudNumericField T="decimal" @bind-Value="_edit.Amount" Label="Amount" Min="0.01m" Format="F2" />
+        <MudTextField T="string" @bind-Value="_edit.Date" Label="Date (yyyy-MM-dd)" MaxLength="10" />
+        <MudSelect T="string" @bind-Value="_edit.Category" Label="Category">
+            @foreach (var name in _categoryNames)
+            {
+                <MudSelectItem Value="@name">@name</MudSelectItem>
+            }
+        </MudSelect>
+        <MudSelect T="string" @bind-Value="_edit.Currency" Label="Currency">
+            @foreach (var currency in CurrencyFormatter.SupportedCurrencies)
+            {
+                <MudSelectItem Value="@currency">@currency</MudSelectItem>
+            }
+        </MudSelect>
+        @if (!string.IsNullOrEmpty(_edit.Note))
+        {
+            <MudText Typo="Typo.caption">@_edit.Note</MudText>
+        }
+        <div class="mt-2">
+            <MudButton Variant="Variant.Filled" Color="Color.Primary" Size="Size.Small" Disabled="@(!Gate.IsWaiting || _busy)" OnClick="AcceptAsync">Accept</MudButton>
+            <MudButton Variant="Variant.Outlined" Size="Size.Small" Class="ml-2" Disabled="@(!Gate.IsWaiting || _busy)" OnClick="Reject">Reject</MudButton>
+        </div>
+    }
+</MudPaper>
+
+@code {
+    [Parameter, EditorRequired]
+    public UIAgent<DraftState> Agent { get; set; } = default!;
+
+    [Parameter, EditorRequired]
+    public ReceiptReviewGate Gate { get; set; } = default!;
+
+    /// <summary>Raised after a receipt was recorded, so the page can refresh anything that shows transactions.</summary>
+    [Parameter]
+    public EventCallback OnRecorded { get; set; }
+
+    private sealed record Row(Guid Id, DateTime UploadedAtUtc, string ContentType, int Bytes);
+
+    private const int MaxPreviewBytes = 600 * 1024;
+
+    private List<Row> _receipts = [];
+    private List<string> _categoryNames = [];
+    private ReceiptProposal? _shown;     // the proposal object the edit copy was made from
+    private ReceiptProposal? _edit;      // what the user is editing: never the proposal object itself
+    private bool _userDecided;
+    private bool _busy;
+    private string? _preview;
+    private Guid? _previewFor;
+    private IDisposable? _stateSub;
+
+    private Guid? SelectedId => Agent.State.Value.Receipt.SelectedId;
+    private ReceiptProposal? Proposal => Agent.State.Value.Receipt.Proposal;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _categoryNames = await Db.Categories.OrderBy(c => c.Name).Select(c => c.Name).ToListAsync();
+        await LoadReceiptsAsync();
+        _stateSub = Agent.State.OnChanged(() => InvokeAsync(OnAgentStateAsync));
+        Gate.Changed += OnGateChanged;
+    }
+
+    private async Task LoadReceiptsAsync()
+    {
+        // Only this user's receipts (the context filters by the signed-in user); the image bytes are not loaded for the list.
+        _receipts = await Db.Receipts.AsNoTracking()
+            .Where(r => r.OcrStatus == ReceiptOcrStatus.Pending)
+            .OrderByDescending(r => r.UploadedAtUtc)
+            .Take(20)
+            .Select(r => new Row(r.Id, r.UploadedAtUtc, r.ContentType, r.ImageBytes.Length))
+            .ToListAsync();
+    }
+
+    private bool _uploading;
+
+    // The receipt is stored for THIS user only (ReceiptUploads, through the circuit's own user-scoped context) and then selected,
+    // so the user can simply ask the assistant to read it.
+    private async Task OnFileSelectedAsync(InputFileChangeEventArgs e)
+    {
+        if (_uploading || Agent.State.HasPendingPredictiveState || CurrentUser.UserId is not { } userId)
+        {
+            return;
+        }
+
+        _uploading = true;
+        try
+        {
+            using var stream = e.File.OpenReadStream(ReceiptUploads.MaxBytes);
+            using var memory = new MemoryStream();
+            await stream.CopyToAsync(memory);
+
+            var result = await ReceiptUploads.CreateAsync(Db, userId, memory.ToArray());
+            if (result.Error is not null)
+            {
+                Snackbar.Add(result.Error, Severity.Warning);
+                return;
+            }
+
+            await LoadReceiptsAsync();
+            Agent.State.Value = new DraftState { Draft = Agent.State.Value.Draft, Receipt = new ReceiptSlice { SelectedId = result.ReceiptId } };
+            await RefreshPreviewAsync();
+            Snackbar.Add("Receipt uploaded and selected. Now ask the assistant to read it.", Severity.Success);
+        }
+        catch (IOException)
+        {
+            Snackbar.Add($"File too large: the limit is {ReceiptUploads.MaxBytes / 1024 / 1024} MB.", Severity.Error);
+        }
+        finally
+        {
+            _uploading = false;
+        }
+    }
+
+    private async Task Select(Guid id)
+    {
+        if (Agent.State.HasPendingPredictiveState)
+        {
+            return;
+        }
+
+        // Selecting again clears the selection. The slice carries ONLY the id; the server checks it is this user's receipt.
+        var next = SelectedId == id ? null : (Guid?)id;
+        Agent.State.Value = new DraftState { Draft = Agent.State.Value.Draft, Receipt = new ReceiptSlice { SelectedId = next } };
+        await RefreshPreviewAsync();
+    }
+
+    private async Task RefreshPreviewAsync()
+    {
+        if (SelectedId is not { } id)
+        {
+            _preview = null;
+            _previewFor = null;
+            return;
+        }
+
+        if (_previewFor == id)
+        {
+            return;
+        }
+
+        _previewFor = id;
+        var row = await Db.Receipts.AsNoTracking().Where(r => r.Id == id)
+            .Select(r => new { r.ContentType, Length = r.ImageBytes.Length }).FirstOrDefaultAsync();
+        if (row is null || row.Length > MaxPreviewBytes || !row.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+        {
+            _preview = null;
+            return;
+        }
+
+        var bytes = await Db.Receipts.AsNoTracking().Where(r => r.Id == id).Select(r => r.ImageBytes).FirstAsync();
+        _preview = $"data:{row.ContentType};base64,{Convert.ToBase64String(bytes)}";
+    }
+
+    private async Task OnAgentStateAsync()
+    {
+        var proposal = Proposal;
+        if (!ReferenceEquals(proposal, _shown))
+        {
+            if (proposal is null)
+            {
+                if (_shown is not null && !_userDecided)
+                {
+                    // The run ended without the assistant waiting for us, so the unreviewed proposal was rolled back.
+                    Snackbar.Add("The proposal was not kept: the assistant did not wait for your review. Ask it to read the receipt again.", Severity.Warning);
+                }
+
+                _edit = null;
+            }
+            else
+            {
+                _edit = new ReceiptProposal
+                {
+                    Vendor = proposal.Vendor, Amount = proposal.Amount, Date = proposal.Date,
+                    Category = proposal.Category, Currency = proposal.Currency, Note = proposal.Note,
+                };
+            }
+
+            _shown = proposal;
+            _userDecided = false;
+        }
+
+        await RefreshPreviewAsync();
+        StateHasChanged();
+    }
+
+    private void OnGateChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task AcceptAsync()
+    {
+        if (_busy || _edit is null || SelectedId is not { } receiptId || CurrentUser.UserId is not { } userId || !Gate.IsWaiting)
+        {
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            var result = await ReceiptCommit.CommitAsync(Db, userId, receiptId, _edit);
+            if (result.Error is not null)
+            {
+                Snackbar.Add(result.Error, Severity.Warning);   // stay here: the user can fix the value or reject
+                return;
+            }
+
+            _userDecided = true;
+            Agent.State.AcceptPredictiveState();
+            Agent.State.Value = new DraftState { Draft = Agent.State.Value.Draft, Receipt = new ReceiptSlice() };   // done: nothing selected, nothing to review
+            Gate.Decide("accepted: the page recorded the receipt as a transaction.");
+            Snackbar.Add("Transaction added from the receipt.", Severity.Success);
+            await LoadReceiptsAsync();
+            await OnRecorded.InvokeAsync();
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private void Reject()
+    {
+        if (_busy || !Gate.IsWaiting)
+        {
+            return;
+        }
+
+        _userDecided = true;
+        Agent.State.RejectPredictiveState();    // back to what was here before the proposal (the selection stays)
+        Gate.Decide("rejected");
+    }
+
+    public void Dispose()
+    {
+        Gate.Changed -= OnGateChanged;
+        _stateSub?.Dispose();
+        try
+        {
+            if (Agent.State.HasPendingPredictiveState)
+            {
+                _userDecided = true;
+                Agent.State.RejectPredictiveState();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // the conversation was torn down first (New chat): nothing left to roll back
+        }
+
+        Gate.Cancel();
+    }
+}

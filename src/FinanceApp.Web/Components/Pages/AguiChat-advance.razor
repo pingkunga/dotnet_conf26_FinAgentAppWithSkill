@@ -11,6 +11,7 @@
 @using FinanceApp.Web.Components.AgUi
 @using FinanceApp.Web.Services.AgUi
 @using FinanceApp.Web.Services.AgUi.Draft
+@using FinanceApp.Web.Services.AgUi.ReceiptReview
 @using Microsoft.AspNetCore.Components.AI
 @using Microsoft.EntityFrameworkCore
 @using Microsoft.Extensions.AI
@@ -26,6 +27,7 @@
 
 <div class="d-flex align-items-center mb-1">
     <MudText Typo="Typo.h5" Class="mr-auto">AG-UI chat (advance)</MudText>
+    <MudSwitch T="bool" Value="_receiptsOpen" ValueChanged="SetReceiptsOpen" Color="Color.Primary" Label="Receipts panel" />
     <MudSwitch T="bool" Value="_panelOpen" ValueChanged="SetPanelOpen" Color="Color.Primary" Label="Transactions panel" />
 </div>
 <MudText Typo="Typo.caption" Class="mb-3">
@@ -35,12 +37,20 @@
     Save yourself. With the panel closed you get the plain approval card.
     The form is also shared state with the agent (endpoint /agui/chat-advance): describe a spending and it drafts the form for you (opening the panel
     if needed); edit the form and it sees your edits; say "save it" and the approval card asks.
+    The Receipts panel is separate: select a receipt, ask the assistant to read it, then check and edit what it read. Nothing is recorded until
+    you press Accept (the assistant cannot record it); Reject leaves everything as it was.
 </MudText>
 
 <MudGrid>
-    @if (_panelOpen)
+    @if (_panelOpen || _receiptsOpen)
     {
         <MudItem xs="12" md="5">
+            @if (_receiptsOpen)
+            {
+                <ReceiptPanel @key="_thread" Agent="_agent" Gate="_gate" OnRecorded="OnReceiptRecordedAsync" />
+            }
+            @if (_panelOpen)
+            {
             <MudPaper Class="pa-3 mb-3" Elevation="3">
                 <MudText Typo="Typo.subtitle1">New transaction</MudText>
                 @if (_formLocked)
@@ -87,10 +97,11 @@
                     <MudText Typo="Typo.caption">No transactions to show.</MudText>
                 }
             </MudPaper>
+            }
         </MudItem>
     }
 
-    <MudItem xs="12" md="@(_panelOpen ? 7 : 12)">
+    <MudItem xs="12" md="@(_panelOpen || _receiptsOpen ? 7 : 12)">
         <div class="ai-chat-frame">
             <ChatPage @key="_thread" Agent="_agent" Placeholder="e.g. add 120 baht lunch under Groceries / show my Transport spending">
                 <Header>
@@ -164,11 +175,48 @@
 
     private string CategoryName() => _categories.FirstOrDefault(c => c.Id == _categoryId)?.Name ?? "";
 
+    // The Receipts panel is its own component with its own slice of the state (the selected receipt and the proposal under review); the
+    // draft form only ever replaces its own part. Nothing is pushed while a receipt proposal is pending: it is not the user's yet.
+    private bool _receiptsOpen;
+    private readonly ReceiptReviewGate _gate = new();
+    private readonly ReceiptProposalTracker _receiptTracker = new();
+
     private void PushState()
+    {
+        if (_panelOpen && !_agent.State.HasPendingPredictiveState)
+        {
+            _agent.State.Value = new DraftState
+            {
+                Draft = new ClientDraft { Amount = _amount, Category = CategoryName(), Note = _description ?? "" },
+                Receipt = _agent.State.Value.Receipt,
+            };
+        }
+    }
+
+    private async Task SetReceiptsOpen(bool open)
+    {
+        _receiptsOpen = open;
+        if (!open)
+        {
+            // Closing the panel drops what was selected and any proposal under review (the assistant hears "rejected").
+            if (_agent.State.HasPendingPredictiveState)
+            {
+                _agent.State.RejectPredictiveState();
+            }
+
+            _gate.Cancel();
+            _agent.State.Value = new DraftState { Draft = _agent.State.Value.Draft, Receipt = new ReceiptSlice() };
+        }
+
+        await Task.CompletedTask;
+    }
+
+    // A receipt was recorded from the Receipts panel: the Transactions panel (if open) should show it.
+    private async Task OnReceiptRecordedAsync()
     {
         if (_panelOpen)
         {
-            _agent.State.Value = new DraftState { Draft = new ClientDraft { Amount = _amount, Category = CategoryName(), Note = _description ?? "" } };
+            await LoadTransactionsAsync();
         }
     }
 
@@ -371,6 +419,7 @@
 
     private void NewChat()
     {
+        _gate.Cancel();
         TearDown();
         _pendingCallId = null;
         _formLocked = false;
@@ -396,6 +445,7 @@
         _guard.Clear();
         _autoRejected.Clear();
         _decided.Clear();
+        _receiptTracker.Reset();
 
         // The tools are declared whether or not the panel is open (a UIAgent's tools are fixed when it is built, and rebuilding it
         // would lose the conversation); with the panel closed they say so. Their arguments are untrusted model output: the category
@@ -404,6 +454,15 @@
             "Show only one category in the Transactions panel that is open beside the chat. Only works while that panel is open.");
         var clearFilter = AIFunctionFactory.Create(() => ClearFilterTool(), "clear_filter",
             "Remove the category filter so the Transactions panel shows all transactions.");
+
+        // The call that keeps the run open while the user reviews a receipt: it returns only when the Receipts panel's Accept or Reject
+        // answers it. Without it the run would end and the unreviewed proposal would be rolled back. No arguments, nothing to trust.
+        var awaitReview = AIFunctionFactory.Create(
+            () => _receiptsOpen && _agent.State.HasPendingPredictiveState
+                ? _gate.WaitAsync()
+                : Task.FromResult("There is no receipt proposal waiting for the user's review."),
+            ReceiptReviewNames.AwaitReviewName,
+            "Wait for the user to review the receipt proposal shown in the Receipts panel. Returns 'accepted' or 'rejected'. Takes no arguments.");
 
         // The skill calls that have a card (one ISkillCardAdapter per skill, registered in DI) become SkillCardBlocks.
         // The form is shared state: it goes out with each request while the panel is open (the server hands it to the model as labelled
@@ -416,18 +475,34 @@
                 RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
                 {
                     ThreadId = thread,
-                    State = _panelOpen ? JsonSerializer.SerializeToElement(_agent.State.Value, StateJson) : JsonSerializer.SerializeToElement<object?>(null),
+                    State = _panelOpen || _receiptsOpen
+                        ? JsonSerializer.SerializeToElement(_agent.State.Value, StateJson)
+                        : JsonSerializer.SerializeToElement<object?>(null),
                 },
             };
             options.AddBlockHandler(new SkillCardHandler(_cardAdapters));
             options.RegisterUIAction(setFilter);
             options.RegisterUIAction(clearFilter);
+            options.RegisterUIAction(awaitReview);
             options.StateMapper = c =>
             {
                 if (c.Update.RawRepresentation is AGUI.Abstractions.StateSnapshotEvent snap
                     && snap.Snapshot.Deserialize<DraftState>(StateJson) is { } state)
                 {
+                    // update_draft replaces the DRAFT only: the receipt part of the state is the Receipts panel's and stays as it is.
+                    state.Receipt = _agent.State.Value.Receipt;
                     c.SetState(state);
+                }
+
+                // What read_receipt returned is a proposal to review: shown (pending), not committed. It is committed by Accept in the
+                // Receipts panel, or rolled back by Reject, by closing the panel, or when the run ends without the review call.
+                if (_receiptsOpen && _receiptTracker.Observe(c.Update.Contents) is { Proposal: { } proposal })
+                {
+                    c.SetPredictiveState(new DraftState
+                    {
+                        Draft = _agent.State.Value.Draft,
+                        Receipt = new ReceiptSlice { SelectedId = _agent.State.Value.Receipt.SelectedId, Proposal = proposal },
+                    });
                 }
             };
         }, new DraftState());
@@ -499,6 +574,7 @@
 
     private void TearDown()
     {
+        _gate.Cancel();
         _stateSub?.Dispose();
         _agent?.Dispose();
         _http?.Dispose();
