@@ -4,6 +4,9 @@ namespace FinanceApp.Web.Services.AgUi.Draft;
 public sealed class DraftState
 {
     public ClientDraft Draft { get; set; } = new();
+
+    /// <summary>The Receipts panel's part (selected receipt, the proposal under review). Kept apart from the draft so each panel owns its own slice.</summary>
+    public ReceiptReview.ReceiptSlice Receipt { get; set; } = new();
 }
 
 public sealed class ClientDraft

@@ -93,12 +93,32 @@ public sealed class ChatAgentProvider(
 
     public AIAgent CreateAgent(string name) => Build(name, extraInstructions: null, tools: null, wrap: null);
 
-    /// <summary>The same agent plus the shared-draft tool and the state wrapper, for /agui/chat-advance only.</summary>
-    public AIAgent CreateAdvanceAgent(string name) => Build(
-        name,
-        AdvanceInstructions,
-        [AIFunctionFactory.Create(Draft.DraftTools.UpdateDraft, Draft.DraftTools.UpdateDraftName)],
-        agent => new Draft.DraftStateAgent(agent, loggerFactory.CreateLogger<Draft.DraftStateAgent>()));
+    /// <summary>
+    /// Extra rules for the Receipts panel of /agui/chat-advance. The user selects a receipt on the page; the assistant only reads it and
+    /// then waits for the user's review (a frontend action the page declares). The page, not the assistant, records the transaction.
+    /// </summary>
+    public const string ReceiptInstructions =
+        " On THIS page the earlier rule about receipts does not apply: the page may have a Receipts panel and you can read the receipt the user selected there. "
+        + "When the user asks you to read their receipt, call read_receipt once with no arguments: it reads the receipt they selected. "
+        + "If it returns an error, tell the user in one short sentence and stop. If it returns a receipt, call await_receipt_review straight away, with no arguments: "
+        + "the user is reviewing and editing the values on the page, and that call waits for their decision. It returns 'accepted' (the page recorded it) or 'rejected'. "
+        + "Never call add_transaction for a receipt and never repeat the receipt's values yourself; afterwards say in one short sentence what happened.";
+
+    /// <summary>The same agent plus the shared-draft tool, the receipt reader and the state wrapper, for /agui/chat-advance only.</summary>
+    public AIAgent CreateAdvanceAgent(string name)
+    {
+        var receipts = new ReceiptReview.ReceiptReviewTools(
+            services.GetRequiredService<IServiceScopeFactory>(), services.GetRequiredService<IChatClient>(), httpContextAccessor,
+            services.GetRequiredService<AiOptions>(), ResolveUserId);
+        return Build(
+            name,
+            AdvanceInstructions + ReceiptInstructions,
+            [
+                AIFunctionFactory.Create(Draft.DraftTools.UpdateDraft, Draft.DraftTools.UpdateDraftName),
+                AIFunctionFactory.Create(receipts.ReadReceipt, ReceiptReview.ReceiptReviewNames.ReadName),
+            ],
+            agent => new Draft.DraftStateAgent(agent, loggerFactory.CreateLogger<Draft.DraftStateAgent>(), httpContextAccessor));
+    }
 
     /// <summary>The same agent plus the two checklist tools (snapshot, then deltas), for /agui/checklist only.</summary>
     public AIAgent CreateChecklistAgent(string name) => Build(
