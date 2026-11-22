@@ -30,13 +30,8 @@
     {
         var thread = Guid.NewGuid().ToString("N");
 
-        // A fresh token for THIS circuit's signed-in user is attached to every request (AgUiHttpClientFactory).
         var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
         _http = ClientFactory.CreateClient(baseAddress);
-
-        // The server keeps the conversation (per-user session store), so only the new messages are sent.
-        @* IChatClient client = new NewMessagesOnlyChatClient(
-            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()))); *@
             
         IChatClient client = new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat").ToString()));
 
