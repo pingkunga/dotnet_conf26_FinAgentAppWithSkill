@@ -19,7 +19,7 @@
 @inject NavigationManager Nav
 @inject IConfiguration Configuration
 @inject IEnumerable<ISkillCardAdapter> CardAdapters
-@inject FinanceDbContext Db
+@inject FinanceApp.Web.Services.UserDbContextFactory DbFactory
 @inject ICurrentUserAccessor CurrentUser
 @inject ISnackbar Snackbar
 
@@ -276,13 +276,21 @@
 
     private async Task LoadPanelAsync()
     {
-        _categories = await Db.Categories.OrderBy(c => c.Name).ToListAsync();
-        _preferredCurrency = (await Db.Users.FindAsync(CurrentUser.UserId))?.PreferredCurrency ?? "USD";
+        // One short-lived context per operation: this page and ReceiptPanel run overlapping awaits on one circuit.
+        await using (var db = DbFactory.Create())
+        {
+            _categories = await db.Categories.OrderBy(c => c.Name).ToListAsync();
+            _preferredCurrency = (await db.Users.FindAsync(CurrentUser.UserId))?.PreferredCurrency ?? "USD";
+        }
+
         await LoadTransactionsAsync();
     }
 
     private async Task LoadTransactionsAsync()
-        => _transactions = await Db.Transactions.Include(t => t.Category).OrderByDescending(t => t.OccurredOn).Take(100).ToListAsync();
+    {
+        await using var db = DbFactory.Create();
+        _transactions = await db.Transactions.AsNoTracking().Include(t => t.Category).OrderByDescending(t => t.OccurredOn).Take(100).ToListAsync();
+    }
 
     private async Task SaveAsync()
     {
@@ -292,19 +300,23 @@
             return;
         }
 
-        Db.Transactions.Add(new Transaction
+        await using (var db = DbFactory.Create())
         {
-            Id = Guid.NewGuid(),
-            UserId = CurrentUser.UserId!.Value,
-            CategoryId = _categoryId,
-            Amount = _amount,
-            Currency = _preferredCurrency,
-            OccurredOn = DateOnly.FromDateTime(_occurredOn ?? DateTime.Today),
-            Description = string.IsNullOrWhiteSpace(_description) ? null : _description,
-            Source = TransactionSource.Manual,
-            CreatedAtUtc = DateTime.UtcNow,
-        });
-        await Db.SaveChangesAsync();
+            db.Transactions.Add(new Transaction
+            {
+                Id = Guid.NewGuid(),
+                UserId = CurrentUser.UserId!.Value,
+                CategoryId = _categoryId,
+                Amount = _amount,
+                Currency = _preferredCurrency,
+                OccurredOn = DateOnly.FromDateTime(_occurredOn ?? DateTime.Today),
+                Description = string.IsNullOrWhiteSpace(_description) ? null : _description,
+                Source = TransactionSource.Manual,
+                CreatedAtUtc = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
         ResetForm();
         await LoadTransactionsAsync();
         Snackbar.Add("Transaction added.", Severity.Success);
