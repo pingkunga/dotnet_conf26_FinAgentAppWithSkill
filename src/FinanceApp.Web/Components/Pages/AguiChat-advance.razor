@@ -37,6 +37,8 @@
     Save yourself. With the panel closed you get the plain approval card.
     The form is also shared state with the agent (endpoint /agui/chat-advance): describe a spending and it drafts the form for you (opening the panel
     if needed); edit the form and it sees your edits; say "save it" and the approval card asks.
+    The chat can also open and close both panels for you (open_transactions_panel, close_transactions_panel, open_receipts_panel,
+    close_receipts_panel); it will not close one while you still have an approval or a receipt proposal to answer. The switches above work too.
     The Receipts panel is separate: select a receipt, ask the assistant to read it, then check and edit what it read. Nothing is recorded until
     you press Accept (the assistant cannot record it); Reject leaves everything as it was.
 </MudText>
@@ -417,6 +419,36 @@
         return $"filter set to {match.Name}";
     }
 
+    // The four panel tools. They run outside the render context, so the work goes through InvokeAsync. What to do (and what the model
+    // is told) comes from PanelToolRules; here it is only wired to the same methods the switches use.
+    private async Task<string> PanelToolAsync(SidePanel panel, bool wantOpen)
+    {
+        var decision = PanelToolRules.Decide(
+            panel, wantOpen,
+            isOpen: panel == SidePanel.Transactions ? _panelOpen : _receiptsOpen,
+            formLocked: _formLocked,
+            proposalPending: _agent.State.HasPendingPredictiveState);
+
+        if (decision.Action != PanelAction.None)
+        {
+            await InvokeAsync(async () =>
+            {
+                if (panel == SidePanel.Transactions)
+                {
+                    await SetPanelOpen(wantOpen);
+                }
+                else
+                {
+                    await SetReceiptsOpen(wantOpen);
+                }
+
+                StateHasChanged();
+            });
+        }
+
+        return decision.Message;
+    }
+
     private string ClearFilterTool()
     {
         if (!_panelOpen)
@@ -467,6 +499,17 @@
         var clearFilter = AIFunctionFactory.Create(() => ClearFilterTool(), "clear_filter",
             "Remove the category filter so the Transactions panel shows all transactions.");
 
+        // Open and close the side panels. No arguments (a parameterless frontend tool needs no server declaration). The rules refuse to
+        // close a panel while the user is in the middle of a decision (PanelToolRules); the switches above keep working as before.
+        var openTransactions = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Transactions, true), PanelToolRules.OpenTransactionsName,
+            "Open the Transactions panel (the transaction form and table) beside the chat. Takes no arguments.");
+        var closeTransactions = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Transactions, false), PanelToolRules.CloseTransactionsName,
+            "Close the Transactions panel. It is refused while the form waits for the user's answer to an approval card. Takes no arguments.");
+        var openReceipts = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Receipts, true), PanelToolRules.OpenReceiptsName,
+            "Open the Receipts panel, where the user selects or uploads a receipt. Takes no arguments.");
+        var closeReceipts = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Receipts, false), PanelToolRules.CloseReceiptsName,
+            "Close the Receipts panel. It is refused while a receipt proposal waits for the user's review. Takes no arguments.");
+
         // The call that keeps the run open while the user reviews a receipt: it returns only when the Receipts panel's Accept or Reject
         // answers it. Without it the run would end and the unreviewed proposal would be rolled back. No arguments, nothing to trust.
         var awaitReview = AIFunctionFactory.Create(
@@ -495,6 +538,10 @@
             options.AddBlockHandler(new SkillCardHandler(_cardAdapters));
             options.RegisterUIAction(setFilter);
             options.RegisterUIAction(clearFilter);
+            options.RegisterUIAction(openTransactions);
+            options.RegisterUIAction(closeTransactions);
+            options.RegisterUIAction(openReceipts);
+            options.RegisterUIAction(closeReceipts);
             options.RegisterUIAction(awaitReview);
             options.StateMapper = c =>
             {
