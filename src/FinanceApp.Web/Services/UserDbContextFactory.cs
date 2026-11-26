@@ -13,6 +13,9 @@ namespace FinanceApp.Web.Services;
 /// </summary>
 public sealed class UserDbContextFactory(DbContextOptions<FinanceDbContext> options, ICurrentUserAccessor currentUser)
 {
+    /// <summary>The signed-in user, from the circuit only (never from the model or the browser).</summary>
+    public Guid UserId => currentUser.UserId ?? throw new InvalidOperationException("There is no signed-in user.");
+
     public FinanceDbContext Create()
     {
         var userId = currentUser.UserId ?? throw new InvalidOperationException("There is no signed-in user.");

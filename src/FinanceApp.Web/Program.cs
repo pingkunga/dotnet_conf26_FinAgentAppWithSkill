@@ -25,6 +25,7 @@ builder.Services.AddMudServices();
 // --- EF Core / current-user (docs/spec.md §2a points 3, 5) ---
 builder.Services.AddScoped<ICurrentUserAccessor, AuthStateCurrentUserAccessor>();
 builder.Services.AddScoped<FinanceApp.Web.Services.UserDbContextFactory>();
+builder.Services.AddScoped<FinanceApp.Web.Services.AgUi.Persistence.ConversationStore>();
 
 var connectionString = builder.Configuration.GetConnectionString("Finance");
 

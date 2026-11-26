@@ -39,10 +39,44 @@ public sealed class NewMessagesOnlyChatClient(IChatClient inner) : DelegatingCha
         return lastAssistant < 0 ? list : list.Skip(lastAssistant + 1).ToList();
     }
 
+    /// <summary>How many earlier messages a resent conversation carries at most (the UI still shows all of them).</summary>
+    public const int MaxTranscriptMessages = 24;
+
+    private int _resendTranscript;
+
+    /// <summary>
+    /// For a conversation put back from storage: its memory on the server (an in-memory session store) may be gone after hours or
+    /// a restart, so the NEXT request carries the earlier conversation once, as plain text, then trimming goes on as before.
+    /// Only the page that restores a saved chat calls this; other pages are unaffected.
+    /// </summary>
+    public void ResendTranscriptOnce() => Volatile.Write(ref _resendTranscript, 1);
+
+    /// <summary>
+    /// The earlier user and assistant text (at most <see cref="MaxTranscriptMessages"/> messages, the latest ones), then the new
+    /// messages (everything after the last assistant message). Tool calls, results and approvals of the earlier turns are left out:
+    /// they would be orphans for the model, and the answers already carry what it learned from them.
+    /// </summary>
+    public static IReadOnlyList<ChatMessage> BuildTranscript(IEnumerable<ChatMessage> messages)
+    {
+        var list = messages.ToList();
+        var lastAssistant = list.FindLastIndex(m => m.Role == ChatRole.Assistant);
+        var earlier = (lastAssistant < 0 ? [] : list.Take(lastAssistant + 1))
+            .Where(m => m.Role == ChatRole.User || m.Role == ChatRole.Assistant)
+            .Select(m => new ChatMessage(m.Role, [.. m.Contents.OfType<TextContent>().Where(t => !string.IsNullOrEmpty(t.Text))]))
+            .Where(m => m.Contents.Count > 0)
+            .TakeLast(MaxTranscriptMessages)
+            .ToList();
+        earlier.AddRange(lastAssistant < 0 ? list : list.Skip(lastAssistant + 1));
+        return earlier;
+    }
+
+    private IReadOnlyList<ChatMessage> Select(IEnumerable<ChatMessage> messages)
+        => Interlocked.Exchange(ref _resendTranscript, 0) == 1 ? BuildTranscript(messages) : Trim(messages);
+
     public override IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var sent = Trim(messages);
+        var sent = Select(messages);
         Note(sent);
         return base.GetStreamingResponseAsync(sent, options, cancellationToken);
     }
@@ -50,7 +84,7 @@ public sealed class NewMessagesOnlyChatClient(IChatClient inner) : DelegatingCha
     public override Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var sent = Trim(messages);
+        var sent = Select(messages);
         Note(sent);
         return base.GetResponseAsync(sent, options, cancellationToken);
     }
