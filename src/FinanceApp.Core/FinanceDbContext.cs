@@ -26,6 +26,10 @@ public sealed class FinanceDbContext(
 
     public DbSet<Receipt> Receipts => Set<Receipt>();
 
+    public DbSet<ChatConversation> ChatConversations => Set<ChatConversation>();
+
+    public DbSet<ConversationUpdate> ConversationUpdates => Set<ConversationUpdate>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -68,6 +72,10 @@ public sealed class FinanceDbContext(
             .HasForeignKey(r => r.ExtractedCategoryId)
             .OnDelete(DeleteBehavior.SetNull);
 
+        // --- Saved chat (persistence chat page) ---
+        modelBuilder.Entity<ChatConversation>().HasKey(c => c.UserId);
+        modelBuilder.Entity<ConversationUpdate>().HasKey(u => new { u.UserId, u.ThreadId, u.Seq });
+
         // --- Indices ---
         modelBuilder.Entity<Budget>()
             .HasIndex(b => new { b.UserId, b.CategoryId, b.PeriodMonth })
@@ -83,6 +91,8 @@ public sealed class FinanceDbContext(
         modelBuilder.Entity<Budget>().HasQueryFilter(b => b.UserId == _currentUserId);
         modelBuilder.Entity<SavingsGoal>().HasQueryFilter(g => g.UserId == _currentUserId);
         modelBuilder.Entity<Receipt>().HasQueryFilter(r => r.UserId == _currentUserId);
+        modelBuilder.Entity<ChatConversation>().HasQueryFilter(c => c.UserId == _currentUserId);
+        modelBuilder.Entity<ConversationUpdate>().HasQueryFilter(u => u.UserId == _currentUserId);
 
         // --- Seed: global default category set, not tied to any user (docs/spec.md §2a point 2) ---
         modelBuilder.Entity<Category>().HasData(
