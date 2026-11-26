@@ -1,0 +1,709 @@
+@page "/agui-chat-advance-persistence"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IDisposable
+@using System.Text.Json
+@using AGUI.Client
+@using FinanceApp.Core
+@using FinanceApp.Core.Abstractions
+@using FinanceApp.Core.Entities
+@using FinanceApp.Core.Formatting
+@using FinanceApp.Web.Components.AgUi
+@using FinanceApp.Web.Services.AgUi
+@using FinanceApp.Web.Services.AgUi.Draft
+@using FinanceApp.Web.Services.AgUi.Persistence
+@using FinanceApp.Web.Services.AgUi.ReceiptReview
+@using Microsoft.AspNetCore.Components.AI
+@using Microsoft.EntityFrameworkCore
+@using Microsoft.Extensions.AI
+@inject AgUiHttpClientFactory ClientFactory
+@inject NavigationManager Nav
+@inject IConfiguration Configuration
+@inject IEnumerable<ISkillCardAdapter> CardAdapters
+@inject FinanceApp.Web.Services.UserDbContextFactory DbFactory
+@inject ICurrentUserAccessor CurrentUser
+@inject ConversationStore Store
+@inject ISnackbar Snackbar
+
+<PageTitle>AG-UI chat (advance, persistence)</PageTitle>
+
+@if (!_ready)
+{
+    @* The saved chat is loaded and put back into the AgentContext before anything is drawn (see the code section). *@
+    <MudProgressLinear Indeterminate="true" Color="Color.Primary" Class="my-4" />
+    return;
+}
+
+<div class="d-flex align-items-center mb-1">
+    <MudText Typo="Typo.h5" Class="mr-auto">AG-UI chat (advance, persistence)</MudText>
+    <MudSwitch T="bool" Value="_receiptsOpen" ValueChanged="SetReceiptsOpen" Color="Color.Primary" Label="Receipts panel" />
+    <MudSwitch T="bool" Value="_panelOpen" ValueChanged="SetPanelOpen" Color="Color.Primary" Label="Transactions panel" />
+</div>
+<MudText Typo="Typo.caption" Class="mb-3">
+    Experiment: a copy of <MudLink Href="/agui-chat-advance">/agui-chat-advance</MudLink> whose chat is saved in the database and comes back when you
+    open the page again (close the tab, come back later, or open it in another browser). New chat starts a fresh one. The rest is the same: a
+    Transactions panel beside the chat. The chat can filter the panel
+    (set_filter / clear_filter run here in your circuit). When you ask it to add a transaction, the details are filled into the panel's form and the
+    approval card asks in the chat: Approve writes it (what the card says, not the form) and the table refreshes; Reject keeps the form so you can press
+    Save yourself. With the panel closed you get the plain approval card.
+    The form is also shared state with the agent (endpoint /agui/chat-advance): describe a spending and it drafts the form for you (opening the panel
+    if needed); edit the form and it sees your edits; say "save it" and the approval card asks.
+    The chat can also open and close both panels for you (open_transactions_panel, close_transactions_panel, open_receipts_panel,
+    close_receipts_panel); it will not close one while you still have an approval or a receipt proposal to answer. The switches above work too.
+    The Receipts panel is separate: select a receipt, ask the assistant to read it, then check and edit what it read. Nothing is recorded until
+    you press Accept (the assistant cannot record it); Reject leaves everything as it was.
+</MudText>
+
+<MudGrid>
+    @if (_panelOpen || _receiptsOpen)
+    {
+        <MudItem xs="12" md="5">
+            @if (_receiptsOpen)
+            {
+                <ReceiptPanel @key="_thread" Agent="_agent" Gate="_gate" OnRecorded="OnReceiptRecordedAsync" />
+            }
+            @if (_panelOpen)
+            {
+            <MudPaper Class="pa-3 mb-3" Elevation="3">
+                <MudText Typo="Typo.subtitle1">New transaction</MudText>
+                @if (_formLocked)
+                {
+                    <MudText Typo="Typo.caption" Color="Color.Warning">Filled by the assistant. Waiting for your answer in the chat.</MudText>
+                }
+                <MudSelect T="Guid?" @bind-Value="CategoryId" Label="Category" Dense="true" Disabled="_formLocked">
+                    @foreach (var c in _categories)
+                    {
+                        <MudSelectItem Value="@((Guid?)c.Id)">@c.Name</MudSelectItem>
+                    }
+                </MudSelect>
+                <MudNumericField T="decimal" @bind-Value="Amount" Label="Amount" Min="0.01m" Format="F2" Dense="true" Disabled="_formLocked" />
+                <MudDatePicker @bind-Date="_occurredOn" Label="Date" Disabled="_formLocked" />
+                <MudTextField T="string" @bind-Value="Description" Label="Description" Dense="true" Disabled="_formLocked" />
+                <MudButton Variant="Variant.Filled" Color="Color.Primary" Size="Size.Small" Class="mt-2" Disabled="_formLocked" OnClick="SaveAsync">Save</MudButton>
+            </MudPaper>
+
+            <MudPaper Class="pa-3" Elevation="3">
+                <div class="d-flex align-center mb-1">
+                    <MudText Typo="Typo.subtitle1" Class="mr-auto">Transactions</MudText>
+                    <MudChip T="string" Size="Size.Small" Color="Color.Info">category: @(_filterCategory ?? "all")</MudChip>
+                    @if (_filterCategory is not null)
+                    {
+                        <MudButton Size="Size.Small" OnClick="ClearFilter">clear</MudButton>
+                    }
+                </div>
+                <MudSimpleTable Dense="true">
+                    <thead><tr><th>Date</th><th>Category</th><th>Amount</th><th>Description</th></tr></thead>
+                    <tbody>
+                    @foreach (var t in Visible)
+                    {
+                        <tr>
+                            <td>@t.OccurredOn.ToString("yyyy-MM-dd")</td>
+                            <td>@(t.Category?.Name ?? "(none)")</td>
+                            <td>@CurrencyFormatter.Format(t.Amount, t.Currency)</td>
+                            <td>@t.Description</td>
+                        </tr>
+                    }
+                    </tbody>
+                </MudSimpleTable>
+                @if (!Visible.Any())
+                {
+                    <MudText Typo="Typo.caption">No transactions to show.</MudText>
+                }
+            </MudPaper>
+            }
+        </MudItem>
+    }
+
+    <MudItem xs="12" md="@(_panelOpen || _receiptsOpen ? 7 : 12)">
+        <div class="ai-chat-frame">
+            @* ChatPage's own parts instead of ChatPage: ChatPage keeps its AgentContext inside and MessageList only picks up the turns that
+               exist when it first receives the context, so a saved chat could not be shown. This page creates the context, puts the saved
+               chat into it, and only then draws (same layout and CSS classes as ChatPage; the package author's own sample does the same:
+               docs/IssueNote_ChatPageCannotRestore.md). *@
+            <CascadingValue Value="_context" IsFixed="true" @key="_context">
+            <div class="sc-ai-root sc-ai-chat-page">
+                <div class="sc-ai-chat-page__header">
+                    <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="NewChat">New chat</MudButton>
+                </div>
+                <div class="sc-ai-chat-page__body">
+                <MessageList>
+                    @* The decisions (what was clicked, repeats of a rejected call) stay here because they belong to this circuit;
+                       the components only draw. The BlockWatch parts draw nothing: they tell this page about a block the message list owns. *@
+                    <BlockRenderer TBlock="FunctionApprovalBlock" Context="approval">
+                        <BlockWatch Block="approval" OnChanged="OnApprovalChanged" />
+                        <ApprovalCard Approval="approval" Status="StatusOf(approval)" Skipped="SkipRepeat(approval)" ShowDebug="_showToolDebug"
+                                      OnApprove="@(() => ApproveCall(approval))" OnReject="@(() => RejectCall(approval))" />
+                    </BlockRenderer>
+                    @* A skill call that has a card (any skill with an ISkillCardAdapter): chip + the card its adapter made. *@
+                    <BlockRenderer TBlock="SkillCardBlock" Context="b">
+                        <BlockWatch Block="b" OnChanged="OnResultBlock" />
+                        <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+                            <ToolChip Block="b" ShowDebug="_showToolDebug" />
+                            <SkillCardView Card="b.Card" />
+                        </MudPaper>
+                    </BlockRenderer>
+                    @* Every other tool call (load_skill, read_skill_resource, scripts without a card): the plain chip. *@
+                    <BlockRenderer TBlock="FunctionInvocationContentBlock" Context="b" When="@(x => x is not SkillCardBlock)">
+                        <BlockWatch Block="b" OnChanged="OnResultBlock" />
+                        <MudPaper Elevation="0" Outlined="true" Class="pa-2 my-1">
+                            <ToolChip Block="b" ShowDebug="_showToolDebug" />
+                        </MudPaper>
+                    </BlockRenderer>
+                    @* set_filter / clear_filter: UI actions (RegisterUIAction in StartChat); each runs here as soon as it is drawn. *@
+                    <BlockRenderer TBlock="UIActionBlock" Context="action">
+                        <AutoInvokeAction Action="action" />
+                    </BlockRenderer>
+                </MessageList>
+                </div>
+                <div class="sc-ai-chat-page__footer">
+                    <div class="sc-ai-chat-page__input-container">
+                        <MessageInput Placeholder="e.g. add 120 baht lunch under Groceries / show my Transport spending" />
+                    </div>
+                </div>
+            </div>
+            </CascadingValue>
+        </div>
+    </MudItem>
+</MudGrid>
+
+@code {
+    private readonly RejectedCallGuard _guard = new();
+    private readonly HashSet<string> _autoRejected = [];
+    private NewMessagesOnlyChatClient _trim = default!;
+    private UIAgent<DraftState> _agent = default!;
+    private IDisposable? _stateSub;
+    private IDisposable? _saveSub;
+    private AgentContext _context = default!;
+    private DbConversationThread _conversation = default!;
+    private bool _ready;
+    private HttpClient? _http;
+    private string _thread = "";
+    private IReadOnlyList<ISkillCardAdapter> _cardAdapters = [];
+
+    // Dev diagnostics: with AgUi:LogModelInput on (the same switch that logs what the model sees) each tool chip also shows
+    // what the page received for it, so "why is there no card" can be answered from the screen.
+    private bool _showToolDebug;
+
+    // The Transactions panel. Plain repository calls scoped to the signed-in user (the same as /Transactions); the agent never
+    // touches this data except through the two filter tools below and the approval-gated skill write.
+    private bool _panelOpen;
+    private List<Category> _categories = [];
+    private List<Transaction> _transactions = [];
+    private string? _filterCategory;
+    private string _preferredCurrency = "USD";
+
+    private Guid? _categoryId;
+    private decimal _amount;
+    private DateTime? _occurredOn = DateTime.Today;
+    private string? _description;
+
+    // The form is the shared state: every edit the user makes goes into the agent's state (it travels with the next request, and the
+    // server hands it to the model as labelled data), and a draft the agent makes (update_draft) is applied to the form.
+    private Guid? CategoryId { get => _categoryId; set { _categoryId = value; PushState(); } }
+    private decimal Amount { get => _amount; set { _amount = value; PushState(); } }
+    private string? Description { get => _description; set { _description = value; PushState(); } }
+
+    private string CategoryName() => _categories.FirstOrDefault(c => c.Id == _categoryId)?.Name ?? "";
+
+    // The Receipts panel is its own component with its own slice of the state (the selected receipt and the proposal under review); the
+    // draft form only ever replaces its own part. Nothing is pushed while a receipt proposal is pending: it is not the user's yet.
+    private bool _receiptsOpen;
+    private readonly ReceiptReviewGate _gate = new();
+    private readonly ReceiptProposalTracker _receiptTracker = new();
+
+    private void PushState()
+    {
+        if (_panelOpen && !_agent.State.HasPendingPredictiveState)
+        {
+            _agent.State.Value = new DraftState
+            {
+                Draft = new ClientDraft { Amount = _amount, Category = CategoryName(), Note = _description ?? "" },
+                Receipt = _agent.State.Value.Receipt,
+            };
+        }
+    }
+
+    private async Task SetReceiptsOpen(bool open)
+    {
+        _receiptsOpen = open;
+        if (!open)
+        {
+            // Closing the panel drops what was selected and any proposal under review (the assistant hears "rejected").
+            if (_agent.State.HasPendingPredictiveState)
+            {
+                _agent.State.RejectPredictiveState();
+            }
+
+            _gate.Cancel();
+            _agent.State.Value = new DraftState { Draft = _agent.State.Value.Draft, Receipt = new ReceiptSlice() };
+        }
+
+        await Task.CompletedTask;
+    }
+
+    // A receipt was recorded from the Receipts panel: the Transactions panel (if open) should show it.
+    private async Task OnReceiptRecordedAsync()
+    {
+        if (_panelOpen)
+        {
+            await LoadTransactionsAsync();
+        }
+    }
+
+    // The agent drafted a transaction (update_draft). Applied to the form, opening the panel if it was closed so the draft can be seen.
+    // Ignored while the form waits for an approval (it is read-only then) and when the state is just the user's own edit coming back.
+    private async Task OnStateChanged()
+    {
+        var draft = _agent.State.Value.Draft;
+        var note = string.IsNullOrEmpty(draft.Note) ? null : draft.Note;
+        if (_formLocked
+            || (draft.Amount == _amount && string.Equals(draft.Category, CategoryName(), StringComparison.OrdinalIgnoreCase) && note == _description))
+        {
+            return;
+        }
+
+        if (!_panelOpen)
+        {
+            await SetPanelOpen(true);
+        }
+
+        _amount = draft.Amount;
+        _description = note;
+        _categoryId = _categories.FirstOrDefault(c => string.Equals(c.Name, draft.Category, StringComparison.OrdinalIgnoreCase))?.Id;
+        StateHasChanged();
+    }
+
+    // The call the form was filled for. While it waits for the user's answer the form is read-only: Approve writes the call the
+    // server held back, so a form edited in the meantime would look like part of the approval when it is not.
+    private string? _pendingCallId;
+    private bool _formLocked;
+
+    private IEnumerable<Transaction> Visible => _filterCategory is null
+        ? _transactions
+        : _transactions.Where(t => string.Equals(t.Category?.Name, _filterCategory, StringComparison.OrdinalIgnoreCase));
+
+    protected override async Task OnInitializedAsync()
+    {
+        _showToolDebug = Configuration.GetValue("AgUi:LogModelInput", false);
+        _cardAdapters = [.. CardAdapters];
+
+        // The user's saved chat comes back (hours later, or in another browser): load it, build the agent and its context, put the
+        // chat into the context, and only then let the page draw (_ready).
+        var savedThreadId = await Store.GetOrCreateCurrentThreadIdAsync();
+        _conversation = await DbConversationThread.LoadAsync(DbFactory, savedThreadId);
+        StartChat();
+        await RestoreSavedChatAsync();
+        _ready = true;
+    }
+
+    // Puts the saved chat into this page's AgentContext, then starts saving new exchanges. The server's own memory of the chat may be
+    // gone after hours or a restart, so the first message after a restore carries the earlier conversation once.
+    // Nothing from the saved chat may act as live afterwards (no locked form, no pending receipt review).
+    private async Task RestoreSavedChatAsync()
+    {
+        await ConversationBinding.RestoreAsync(_context, _conversation);
+        if (_conversation.HasHistory)
+        {
+            _trim.ResendTranscriptOnce();
+        }
+
+        _pendingCallId = null;
+        _formLocked = false;
+        _saveSub = ConversationBinding.Bind(_context, _conversation,
+            ex => _ = InvokeAsync(() => Snackbar.Add($"The chat could not be saved: {ex.Message}", Severity.Error)));
+    }
+
+    private async Task SetPanelOpen(bool open)
+    {
+        _panelOpen = open;
+        if (open)
+        {
+            await LoadPanelAsync();
+        }
+        else
+        {
+            // Closing the panel drops what was filled for a pending card; the card in the chat stays and works as usual.
+            _formLocked = false;
+            _pendingCallId = null;
+        }
+    }
+
+    private async Task LoadPanelAsync()
+    {
+        // One short-lived context per operation: this page and ReceiptPanel run overlapping awaits on one circuit.
+        await using (var db = DbFactory.Create())
+        {
+            _categories = await db.Categories.OrderBy(c => c.Name).ToListAsync();
+            _preferredCurrency = (await db.Users.FindAsync(CurrentUser.UserId))?.PreferredCurrency ?? "USD";
+        }
+
+        await LoadTransactionsAsync();
+    }
+
+    private async Task LoadTransactionsAsync()
+    {
+        await using var db = DbFactory.Create();
+        _transactions = await db.Transactions.AsNoTracking().Include(t => t.Category).OrderByDescending(t => t.OccurredOn).Take(100).ToListAsync();
+    }
+
+    private async Task SaveAsync()
+    {
+        if (_categoryId is null || _amount <= 0)
+        {
+            Snackbar.Add("Pick a category and enter an amount greater than zero.", Severity.Warning);
+            return;
+        }
+
+        await using (var db = DbFactory.Create())
+        {
+            db.Transactions.Add(new Transaction
+            {
+                Id = Guid.NewGuid(),
+                UserId = CurrentUser.UserId!.Value,
+                CategoryId = _categoryId,
+                Amount = _amount,
+                Currency = _preferredCurrency,
+                OccurredOn = DateOnly.FromDateTime(_occurredOn ?? DateTime.Today),
+                Description = string.IsNullOrWhiteSpace(_description) ? null : _description,
+                Source = TransactionSource.Manual,
+                CreatedAtUtc = DateTime.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        ResetForm();
+        await LoadTransactionsAsync();
+        Snackbar.Add("Transaction added.", Severity.Success);
+    }
+
+    private void ResetForm()
+    {
+        _categoryId = null;
+        _amount = 0;
+        _occurredOn = DateTime.Today;
+        _description = null;
+        PushState();
+    }
+
+    // ---- what the approval card and its result do to the panel ----
+
+    private static string? CallIdOf(FunctionApprovalBlock approval) => (approval.InnerBlock as FunctionInvocationContentBlock)?.Call?.CallId;
+
+    private Task OnApprovalChanged(ContentBlock block)
+    {
+        if (block is not FunctionApprovalBlock approval)
+        {
+            return Task.CompletedTask;
+        }
+
+        var status = StatusOf(approval);
+        var callId = CallIdOf(approval);
+
+        if (status == ApprovalStatus.Pending && _panelOpen && _pendingCallId is null && callId is not null
+            && TransactionDraft.TryRead(approval.Arguments, out var draft))
+        {
+            // 1.1 / 1.2: the panel is open, so the details go into its form and the card asks in the chat.
+            _pendingCallId = callId;
+            _formLocked = true;
+            _amount = draft.Amount;
+            _description = draft.Description;
+            _occurredOn = (draft.OccurredOn ?? DateOnly.FromDateTime(DateTime.Today)).ToDateTime(TimeOnly.MinValue);
+            _categoryId = _categories.FirstOrDefault(c => string.Equals(c.Name, draft.CategoryName, StringComparison.OrdinalIgnoreCase))?.Id;
+            PushState();
+            StateHasChanged();
+        }
+        else if (status == ApprovalStatus.Rejected && callId is not null && callId == _pendingCallId)
+        {
+            // 1.2: rejected, the form keeps the data and the user can press Save themselves.
+            _pendingCallId = null;
+            _formLocked = false;
+            StateHasChanged();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task OnResultBlock(ContentBlock block)
+    {
+        if (block is not FunctionInvocationContentBlock { HasResult: true } call
+            || _pendingCallId is null || call.Call?.CallId != _pendingCallId)
+        {
+            return;
+        }
+
+        // 1.1: the approved write has run (its result is a block of its own, with the same call id). Reload from the repository.
+        var text = ToolResultText.Of(call.Result) ?? "";
+        _pendingCallId = null;
+        _formLocked = false;
+        if (text.StartsWith("Added", StringComparison.Ordinal))
+        {
+            ResetForm();
+            Snackbar.Add(text, Severity.Success);
+        }
+        else
+        {
+            Snackbar.Add($"The assistant's write did not go through: {text}", Severity.Warning);
+        }
+
+        await LoadTransactionsAsync();
+        StateHasChanged();
+    }
+
+    // ---- the two frontend tools: they run here, in the circuit, and only change what this page shows ----
+
+    private void ClearFilter() => _filterCategory = null;
+
+    private string SetFilter(string category)
+    {
+        if (!_panelOpen)
+        {
+            return "The Transactions panel is closed, so nothing was filtered. Ask the user to open it.";
+        }
+
+        var match = _categories.FirstOrDefault(c => string.Equals(c.Name, category, StringComparison.OrdinalIgnoreCase));
+        if (match is null)
+        {
+            return $"There is no category named '{category}'. Available: {string.Join(", ", _categories.Select(c => c.Name))}.";
+        }
+
+        _filterCategory = match.Name;
+        _ = InvokeAsync(StateHasChanged);
+        return $"filter set to {match.Name}";
+    }
+
+    // The four panel tools. They run outside the render context, so the work goes through InvokeAsync. What to do (and what the model
+    // is told) comes from PanelToolRules; here it is only wired to the same methods the switches use.
+    private async Task<string> PanelToolAsync(SidePanel panel, bool wantOpen)
+    {
+        var decision = PanelToolRules.Decide(
+            panel, wantOpen,
+            isOpen: panel == SidePanel.Transactions ? _panelOpen : _receiptsOpen,
+            formLocked: _formLocked,
+            proposalPending: _agent.State.HasPendingPredictiveState);
+
+        if (decision.Action != PanelAction.None)
+        {
+            await InvokeAsync(async () =>
+            {
+                if (panel == SidePanel.Transactions)
+                {
+                    await SetPanelOpen(wantOpen);
+                }
+                else
+                {
+                    await SetReceiptsOpen(wantOpen);
+                }
+
+                StateHasChanged();
+            });
+        }
+
+        return decision.Message;
+    }
+
+    private string ClearFilterTool()
+    {
+        if (!_panelOpen)
+        {
+            return "The Transactions panel is closed, so there is no filter to clear.";
+        }
+
+        _filterCategory = null;
+        _ = InvokeAsync(StateHasChanged);
+        return "filter cleared, showing all transactions";
+    }
+
+    private async Task NewChat()
+    {
+        _ready = false;   // the old agent is disposed below; nothing may draw it while the new chat is being saved
+        _gate.Cancel();
+        TearDown();
+        _pendingCallId = null;
+        _formLocked = false;
+        _conversation = DbConversationThread.CreateEmpty(DbFactory, await Store.StartNewAsync());
+        StartChat();
+        await RestoreSavedChatAsync();   // nothing saved yet: it only starts saving the new chat
+        _ready = true;
+    }
+
+    private void StartChat()
+    {
+        _thread = Guid.NewGuid().ToString("N");
+        var thread = _thread;
+
+        // A fresh token for THIS circuit's signed-in user is attached to every request (AgUiHttpClientFactory).
+        var baseAddress = ClientFactory.ResolveBaseAddress(Nav.BaseUri);
+        _http = ClientFactory.CreateClient(baseAddress);
+        // Declaring a tool makes the server send its approval request as a plain tool call; HiddenApprovalChatClient turns it back
+        // into an approval request (docs/AGUI_Migration_Progress.md). The server keeps this conversation (per-user session store),
+        // so the client sends only the new messages.
+        _trim = new NewMessagesOnlyChatClient(new HiddenApprovalChatClient(
+            new AGUIChatClient(new AGUIChatClientOptions(_http, new Uri(baseAddress, "agui/chat-advance").ToString()))));
+        // Markdown in the model's text becomes structured rich text, which ChatPage renders itself (user messages on
+        // the right, assistant on the left, theme-aware tables/lists/code) - so this page has no text renderer of its own.
+        IChatClient client = new MarkdownRichTextChatClient(_trim);
+        _guard.Clear();
+        _autoRejected.Clear();
+        _decided.Clear();
+        _receiptTracker.Reset();
+
+        // The tools are declared whether or not the panel is open (a UIAgent's tools are fixed when it is built, and rebuilding it
+        // would lose the conversation); with the panel closed they say so. Their arguments are untrusted model output: the category
+        // is matched against the user's own list and nothing else is read from it.
+        var setFilter = AIFunctionFactory.Create((string category) => SetFilter(category), "set_filter",
+            "Show only one category in the Transactions panel that is open beside the chat. Only works while that panel is open.");
+        var clearFilter = AIFunctionFactory.Create(() => ClearFilterTool(), "clear_filter",
+            "Remove the category filter so the Transactions panel shows all transactions.");
+
+        // Open and close the side panels. No arguments (a parameterless frontend tool needs no server declaration). The rules refuse to
+        // close a panel while the user is in the middle of a decision (PanelToolRules); the switches above keep working as before.
+        var openTransactions = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Transactions, true), PanelToolRules.OpenTransactionsName,
+            "Open the Transactions panel (the transaction form and table) beside the chat. Takes no arguments.");
+        var closeTransactions = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Transactions, false), PanelToolRules.CloseTransactionsName,
+            "Close the Transactions panel. It is refused while the form waits for the user's answer to an approval card. Takes no arguments.");
+        var openReceipts = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Receipts, true), PanelToolRules.OpenReceiptsName,
+            "Open the Receipts panel, where the user selects or uploads a receipt. Takes no arguments.");
+        var closeReceipts = AIFunctionFactory.Create(() => PanelToolAsync(SidePanel.Receipts, false), PanelToolRules.CloseReceiptsName,
+            "Close the Receipts panel. It is refused while a receipt proposal waits for the user's review. Takes no arguments.");
+
+        // The call that keeps the run open while the user reviews a receipt: it returns only when the Receipts panel's Accept or Reject
+        // answers it. Without it the run would end and the unreviewed proposal would be rolled back. No arguments, nothing to trust.
+        var awaitReview = AIFunctionFactory.Create(
+            () => _receiptsOpen && _agent.State.HasPendingPredictiveState
+                ? _gate.WaitAsync()
+                : Task.FromResult("There is no receipt proposal waiting for the user's review."),
+            ReceiptReviewNames.AwaitReviewName,
+            "Wait for the user to review the receipt proposal shown in the Receipts panel. Returns 'accepted' or 'rejected'. Takes no arguments.");
+
+        // The skill calls that have a card (one ISkillCardAdapter per skill, registered in DI) become SkillCardBlocks.
+        // The form is shared state: it goes out with each request while the panel is open (the server hands it to the model as labelled
+        // data), and the agent's update_draft comes back as a STATE_SNAPSHOT. UIAgent<T> does not send its state by itself.
+        _agent = new UIAgent<DraftState>(client, options =>
+        {
+            options.ChatOptions = new ChatOptions
+            {
+                ConversationId = thread,
+                RawRepresentationFactory = _ => new AGUI.Abstractions.RunAgentInput
+                {
+                    ThreadId = thread,
+                    State = _panelOpen || _receiptsOpen
+                        ? JsonSerializer.SerializeToElement(_agent.State.Value, StateJson)
+                        : JsonSerializer.SerializeToElement<object?>(null),
+                },
+            };
+            options.Thread = _conversation;
+            options.AddBlockHandler(new SkillCardHandler(_cardAdapters));
+            options.RegisterUIAction(setFilter);
+            options.RegisterUIAction(clearFilter);
+            options.RegisterUIAction(openTransactions);
+            options.RegisterUIAction(closeTransactions);
+            options.RegisterUIAction(openReceipts);
+            options.RegisterUIAction(closeReceipts);
+            options.RegisterUIAction(awaitReview);
+            options.StateMapper = c =>
+            {
+                // A saved chat being put back must not change the form or the receipt review.
+                if (_conversation.Restoring)
+                {
+                    return;
+                }
+
+                if (c.Update.RawRepresentation is AGUI.Abstractions.StateSnapshotEvent snap
+                    && snap.Snapshot.Deserialize<DraftState>(StateJson) is { } state)
+                {
+                    // update_draft replaces the DRAFT only: the receipt part of the state is the Receipts panel's and stays as it is.
+                    state.Receipt = _agent.State.Value.Receipt;
+                    c.SetState(state);
+                }
+
+                // What read_receipt returned is a proposal to review: shown (pending), not committed. It is committed by Accept in the
+                // Receipts panel, or rolled back by Reject, by closing the panel, or when the run ends without the review call.
+                if (_receiptsOpen && _receiptTracker.Observe(c.Update.Contents) is { Proposal: { } proposal })
+                {
+                    c.SetPredictiveState(new DraftState
+                    {
+                        Draft = _agent.State.Value.Draft,
+                        Receipt = new ReceiptSlice { SelectedId = _agent.State.Value.Receipt.SelectedId, Proposal = proposal },
+                    });
+                }
+            };
+        }, new DraftState());
+        _context = new AgentContext(_agent);
+        _stateSub = _agent.State.OnChanged(() => InvokeAsync(OnStateChanged));
+    }
+
+    private static readonly JsonSerializerOptions StateJson = new(JsonSerializerDefaults.Web);
+
+    // What the user chose on each card, set the moment they click so the buttons go away at once (the block's own Status
+    // follows a moment later). Only the first answer counts, so a second click is impossible.
+    private readonly Dictionary<string, ApprovalStatus> _decided = [];
+
+    private ApprovalStatus StatusOf(FunctionApprovalBlock approval)
+        => approval.Status != ApprovalStatus.Pending ? approval.Status
+            : _decided.TryGetValue(approval.Id, out var chosen) ? chosen : ApprovalStatus.Pending;
+
+    private void ApproveCall(FunctionApprovalBlock approval)
+    {
+        if (StatusOf(approval) != ApprovalStatus.Pending)
+        {
+            return;
+        }
+
+        _decided[approval.Id] = ApprovalStatus.Approved;
+        approval.Approve();
+    }
+
+    private void RejectCall(FunctionApprovalBlock approval)
+    {
+        if (StatusOf(approval) != ApprovalStatus.Pending)
+        {
+            return;
+        }
+
+        _decided[approval.Id] = ApprovalStatus.Rejected;
+        _guard.Remember(_trim.UserTurn, approval.ToolName, approval.Arguments);
+        approval.Reject();
+
+        // The block's own Status follows a moment later; the form is given back to the user right away.
+        if (CallIdOf(approval) is { } callId && callId == _pendingCallId)
+        {
+            _pendingCallId = null;
+            _formLocked = false;
+        }
+    }
+
+    // A small model often repeats the call right after a Reject. Reject a repeat for the user instead of showing the
+    // same card again; a new user message starts a new turn, so asking again later works normally.
+    // The card the user rejected themselves is not a "repeat" of itself (it used to turn into a "skipped" line).
+    private bool SkipRepeat(FunctionApprovalBlock approval)
+    {
+        if (_decided.ContainsKey(approval.Id) && !_autoRejected.Contains(approval.Id))
+        {
+            return false;
+        }
+
+        if (!_guard.IsRepeat(_trim.UserTurn, approval.ToolName, approval.Arguments))
+        {
+            return false;
+        }
+
+        if (_autoRejected.Add(approval.Id))
+        {
+            _ = InvokeAsync(() => approval.Reject());
+        }
+
+        return true;
+    }
+
+    private void TearDown()
+    {
+        _gate.Cancel();
+        _stateSub?.Dispose();
+        _saveSub?.Dispose();
+        _context?.Dispose();
+        _agent?.Dispose();
+        _http?.Dispose();
+    }
+
+    public void Dispose() => TearDown();
+}
