@@ -583,7 +583,10 @@ Type these into the chat UI — the same request works in Thai or English; both 
 
 | Feature | Thai | English |
 |---|---|---|
-| Budgeting | เดือนนี้ฉันใช้เงินไปเท่าไหร่แล้วในหมวดอาหาร | How much have I spent on Food this month? |
+| Budgeting | เดือนนี้ฉันกินข้าวนอกบ้านไปเท่าไหร่แล้ว | How much have I spent on Dining this month? |
+| Budgeting | เดือนนี้ซื้อของเข้าบ้านไปเท่าไหร่แล้ว | How much have I spent on Groceries this month? |
+| Budgeting | วันนี้กินข้าวกลางวันที่ร้าน 120 บาท บันทึกให้หน่อย (ลงหมวด Dining) | Record a 120 THB lunch at a restaurant (goes to Dining) |
+| Budgeting | ซื้อของที่ซุปเปอร์ 850 บาท บันทึกให้หน่อย (ลงหมวด Groceries) | I bought 850 THB of groceries at the supermarket, please record it (goes to Groceries) |
 | Budgeting | ช่วยโอนงบจากหมวด Entertainment ไปหมวด Groceries 500 บาท | Transfer 500 THB of budget from Entertainment to Groceries |
 | Budgeting | วันนี้ได้เงินเดือน 30,000 บาท บันทึกให้หน่อย | I got my 30,000 THB salary today, please record it |
 | Budgeting | ตั้งงบหมวด Dining เดือนนี้ 4,000 บาท | Set my Dining budget to 4,000 THB for this month |
@@ -599,6 +602,10 @@ Type these into the chat UI — the same request works in Thai or English; both 
 | Goals progress | เป้าหมายการออมของฉันตอนนี้ไปถึงไหนแล้ว | How is my savings goal progress looking right now? |
 | Emergency fund | ฉันควรมีเงินสำรองฉุกเฉินเท่าไหร่ และควรเก็บไว้ที่ไหน | How much emergency fund should I have, and where should I keep it? |
 | Debt payoff | ฉันควรใช้วิธี snowball หรือ avalanche ในการโปะหนี้ | Should I use the snowball or avalanche method to pay off debt? |
+
+Food categories: **Groceries** is food bought to cook at home, **Dining** is eating out for any meal
+(breakfast, lunch or dinner, not only dinner). There is no `Food`, `Breakfast` or `Lunch` category. Category
+names are matched case-insensitively, and the model can call `list_categories` to see the stored names.
 
 ## Status
 
