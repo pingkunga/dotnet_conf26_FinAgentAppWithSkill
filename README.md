@@ -27,7 +27,7 @@ that currency, and receipt OCR records the currency it detects on the receipt.
 
 ## Tech stack
 
-- **Runtime**: .NET 10, new `.slnx` solution format
+- **Runtime**: .NET 11 (RC SDK), new `.slnx` solution format
 - **UI**: Blazor Server (Interactive Server render mode) + [MudBlazor](https://mudblazor.com/) 9.8.0;
   [Markdig](https://github.com/xoofx/markdig) 1.3.2 (`.UseAdvancedExtensions().DisableHtml()`) renders
   assistant messages as sanitized markdown/tables
@@ -35,6 +35,10 @@ that currency, and receipt OCR records the currency it detects on the receipt.
   (`Microsoft.AspNetCore.Identity.EntityFrameworkCore` 10.0.12, `IdentityDbContext<ApplicationUser>`)
 - **Agents / skills**: `Microsoft.Agents.AI` + `Microsoft.Agents.AI.Harness` 1.22.0 (`HarnessAgent`,
   `AgentSkillsProviderBuilder`), `Microsoft.Extensions.AI` 10.10.0 (`IChatClient` abstraction)
+- **AG-UI chat (experimental, prerelease)**: `Microsoft.AspNetCore.Components.AI` 0.1.0-preview (Blazor
+  `ChatPage`, `MessageList`, `UIAgent`, content blocks), `AGUI.Client` 1.0.1,
+  `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore` 1.26.0-preview (`MapAGUIServer`). See
+  [AG-UI chat](#ag-ui-chat-microsoftaspnetcorecomponentsai)
 - **LLM providers** (switched by config, one `IChatClient` construction path for all 5):
   - Azure OpenAI / OpenAI — `Microsoft.Extensions.AI.OpenAI` + `OpenAI` 2.14.0
   - Ollama — `OllamaSharp` 5.4.30
@@ -49,6 +53,68 @@ that currency, and receipt OCR records the currency it detects on the receipt.
 
 Multi-provider `ChatClientFactory` is ported from a sister project's pattern
 (`github.com/pingkunga/gitea-aihook`).
+
+## System overview
+
+Five projects under `src/` plus four test projects. Arrows point from a project to what it references.
+At runtime there are three processes (`web`, `mcpserver`, `postgres`) and one external LLM provider.
+
+```mermaid
+flowchart LR
+    Browser(["Browser<br/>Blazor Server circuit"])
+
+    subgraph Runtime["Runtime (docker compose: web, mcpserver, postgres)"]
+        Web["FinanceApp.Web<br/>Blazor Server host<br/>Chat.razor, AG-UI pages, /agui/*<br/>owns EF migrations :8080"]
+        Mcp["FinanceApp.McpServer<br/>standing HTTP MCP service<br/>JWT bearer, read-only DB :5299"]
+        PG[("PostgreSQL :5432")]
+    end
+
+    LLM[["LLM provider<br/>Azure / OpenAI / Ollama / Gemini / Anthropic"]]
+    FX[["api.frankfurter.dev<br/>exchange rates"]]
+    Py["python subprocess<br/>savings-calculator scripts"]
+
+    Browser <-->|"SignalR + SSE (AG-UI)"| Web
+    Web -->|"IChatClient"| LLM
+    Web -->|"short-lived JWT, resources/read"| Mcp
+    Web -->|"EF Core"| PG
+    Mcp -->|"EF Core (read-only)"| PG
+    Web -->|"HttpClient"| FX
+    Web -->|"SubprocessScriptRunner"| Py
+
+    subgraph Libs["Class libraries"]
+        Skills["FinanceApp.Skills<br/>BudgetSkill, ExchangeRateSkill (class-based)<br/>ReceiptOcrSkillFactory (inline)"]
+        AI["FinanceApp.AI<br/>ChatClientFactory, AgentFactory<br/>skill activity + approval policy"]
+        Core["FinanceApp.Core<br/>entities, FinanceDbContext<br/>repositories, CurrencyFormatter"]
+    end
+
+    Web --> Skills
+    Web --> AI
+    Web --> Core
+    Skills --> AI
+    Skills --> Core
+    Mcp --> Core
+
+    subgraph Tests["tests/"]
+        T1["Skills.Tests"]
+        T2["AI.Tests"]
+        T3["McpServer.Tests"]
+        T4["Web.Tests"]
+    end
+
+    T1 -.-> Skills
+    T2 -.-> AI
+    T3 -.-> Mcp
+    T4 -.-> Web
+```
+
+Rules the layout enforces:
+- `Core` references nothing else. `AI` references no other project and has no ASP.NET dependency.
+- `McpServer` references only `Core`, so it cannot see the agent or any skill code. It is a separate process
+  that never migrates the database.
+- `Web` is the only project that wires everything together (agent, skills, MCP client, AG-UI endpoints).
+- The four skill-source types reach the agent differently: class-based and inline live in `Skills`
+  (in-process), file-based skills are read from `skills/` and run through a Python subprocess, and MCP-based
+  skills come over HTTP from `McpServer`.
 
 ## Project structure
 
@@ -74,7 +140,9 @@ src/
                            AgentActivityLog.razor, ReceiptUpload.razor, Goals.razor, Transactions.razor,
                            Budgets.razor. FrankfurterExchangeRateService (IExchangeRateService over
                            HttpClient), McpSkillsExtractionDirectory (per-session temp dir for MCP archive
-                           skills, deleted when the session ends).
+                           skills, deleted when the session ends). AG-UI chat: Components/Pages/Agui*.razor,
+                           Components/AgUi/ (approval card, tool chip, skill cards), Services/AgUi/ (/agui/*
+                           endpoints, token, chat clients, Persistence/ for saving chats in Postgres).
 
 tests/
   FinanceApp.Skills.Tests/    BudgetSkill, ExchangeRateSkill, ReceiptOcrSkillFactory, SubprocessScriptRunner,
@@ -98,6 +166,8 @@ src/FinanceApp.McpServer/skills/   MCP-hosted skill content
 docs/
   spec.md                                    Full technical specification (source of truth)
   diagram_chatsession_approval_flow.md       Detailed mermaid doc for the tool-approval sub-flow
+  AGUI_*.md, AGUI_FileMap/                   AG-UI / Blazor AI components: feature matrix, file map, lessons
+  IssueNote_ChatPageCannotRestore.md         Why ChatPage cannot restore a saved chat, and the fix
 ```
 
 ## Getting started
@@ -120,6 +190,8 @@ needed for the `exchange-rates` skill (Frankfurter API).
    | `MCP_BASE_URL` | Where `FinanceApp.Web` reaches the standing MCP server |
    | `MCP_SIGNING_KEY` | Shared signing key for the short-lived per-session JWT the Web app mints |
    | `AUTO_MIGRATE` | Gate for `FinanceApp.Web` running `Database.MigrateAsync()` on startup |
+   | `AGUI_SIGNING_KEY` | Signing key (at least 32 characters) for the 5-minute token the AG-UI pages use to call `/agui/*`. Compose passes it to `web` as `AgUi__SigningKey`. Required for the AG-UI pages outside Development (prod compose stops if unset); `dotnet run` locally can use env var `AgUi__SigningKey` or the Development random key |
+   | `AGUI_LOG_MODEL_INPUT` | `true` logs what is sent to the model on the AG-UI pages (debug only) |
 
 2. **Local dev inner loop** (McpServer is a standing service — start it first, it's no longer spawned as
    a per-session subprocess):
@@ -127,6 +199,8 @@ needed for the `exchange-rates` skill (Frankfurter API).
    ```bash
    docker compose up postgres -d
    dotnet run --project src/FinanceApp.McpServer   # standing HTTP service
+   
+   $env:AgUi__LogModelInput = "true"
    dotnet run --project src/FinanceApp.Web         # auto-migrates DB, connects to McpServer over HTTP
    dotnet watch --project src/FinanceApp.Web       # hot reload variant
    ```
@@ -404,6 +478,53 @@ server:
 | MCP token issuance / client | `src/FinanceApp.Web/Services/McpAccessTokenIssuer.cs`, `McpServerLauncher.cs` | `TryStartAsync` |
 | MCP server registry | `src/FinanceApp.McpServer/McpSkillRegistry.cs` | aggregates every `IMcpSkillResourceHandler` |
 
+## AG-UI chat (Microsoft.AspNetCore.Components.AI)
+
+Besides the in-process `Chat.razor` above, the app has a second chat built on the experimental **Blazor AI
+components** (`Microsoft.AspNetCore.Components.AI`, prerelease for all of .NET 11) and the **AG-UI**
+protocol. It reuses the same skills and the same per-user isolation. The old chat stays for comparison.
+
+**Two layers**
+
+| Layer | Package | Role |
+|---|---|---|
+| Blazor AI components | `Microsoft.AspNetCore.Components.AI` | UI: `ChatPage`, `MessageList`, `MessageInput`, `UIAgent<TState>`, content blocks (`FunctionApprovalBlock`, `UIActionBlock`, rich text) |
+| AG-UI client / server | `AGUI.Client`, `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore` | SSE event stream between the page and the agent: text, tool calls, approvals, shared state (`STATE_SNAPSHOT` / `STATE_DELTA`) |
+
+**Pages** (menu *AGUI Chat*, all require sign-in)
+
+| Route | What it shows |
+|---|---|
+| `/agui-chat-plain` | `ChatPage` with defaults only |
+| `/agui-chat` | Full chat: tool chips, Approve / Reject card, skill cards (progress, line chart), markdown |
+| `/agui-chat-advance` | The above plus a Transactions panel (frontend tools `set_filter` / `clear_filter`), a shared draft form (state snapshot) and a receipts review panel. Nothing is stored |
+| `/agui-chat-advance-persistence` | Copy of `advance` that saves the chat in Postgres and restores messages and tool chips when the page is reopened. Has a *New chat* button |
+| `/agui-draft`, `/agui-checklist` | Pilots: shared form + frontend actions, and a monthly checklist (snapshot + delta) |
+| `/agui-diagnostics` | Shows the user the server resolved for the token |
+
+**How a request is secured.** The page mints a 5-minute JWT (`AgUiAccessTokenIssuer`) and calls
+`/agui/*` (`MapGroup("/agui").RequireAuthorization(...)` in `AgUiEndpoints.cs`). `AgentRequestContext`
+resolves the user from the validated token on every request, never from an argument the model or the
+browser supplies. The agent is shared, so every skill call reads the user per call, not at agent creation.
+
+**Endpoints** (`src/FinanceApp.Web/Services/AgUi/AgUiEndpoints.cs`): `/agui/chat`, `/agui/chat-advance`,
+`/agui/checklist`, `/agui/draft`, plus `/agui/health` and (development only) `/agui/whoami`.
+
+**Saving and restoring a chat** (`/agui-chat-advance-persistence`). `ChatPage` hides its `AgentContext`, and
+`AgentContext.RestoreAsync` adds turns silently, so a restore through `ChatPage` shows an empty screen. The
+page therefore owns the context, restores it **before the first draw**, and renders `MessageList` +
+`MessageInput` itself. Storage is two tables, `ChatConversations` and `ConversationUpdates`, scoped per user
+by an EF query filter; the update JSON is a `text` column, not `jsonb`, because `jsonb` reorders keys and
+breaks the `$type` discriminator. A finished exchange is written only when the chat is Idle (dropped on
+error), and an answered approval is replayed without calling the model. Details and limits:
+[`docs/IssueNote_ChatPageCannotRestore.md`](docs/IssueNote_ChatPageCannotRestore.md). Apply the migration
+(`AUTO_MIGRATE`) before opening the page.
+
+**Known limits.** Everything here is experimental. Evidence comes from one model (Qwen3.5-9B) and
+scripted fake-model tests, and the persistence page has not been checked on screen against a real model. A
+frontend tool that is declared on the client silences server-side approval, so the Transactions filter is
+used only where no approval is needed (see the feature matrix).
+
 ## Testing
 
 `dotnet test` at the repo root runs everything — the whole suite is **Docker/Postgres/LLM-free**.
@@ -481,7 +602,7 @@ Type these into the chat UI — the same request works in Thai or English; both 
 
 ## Status
 
-Implementation status is tracked in detail in [`AGENTS.md`](AGENTS.md.md) and
+Implementation status is tracked in detail in [`AGENTS.md`](AGENTS.md) and
 [`docs/spec.md`](docs/spec.md) — both are kept current as work lands. Headline gaps, carried forward
 deliberately rather than silently:
 

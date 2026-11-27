@@ -52,6 +52,10 @@ services:
       ConnectionStrings__Finance: "Host=postgres;Database=${POSTGRES_DB:-financeapp};Username=${POSTGRES_USER:-financeapp};Password=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.prod}"
       Mcp__BaseUrl: ${MCP_BASE_URL:-http://mcpserver:8080}
       Mcp__SigningKey: ${MCP_SIGNING_KEY:?MCP_SIGNING_KEY must be set in .env.prod — must match mcpserver's value, >=32 bytes}
+      # Signs the 5-minute token the AG-UI pages use for /agui/*. Required: without it /agui/* rejects every
+      # request (401). Use a different value from MCP_SIGNING_KEY.
+      AgUi__SigningKey: ${AGUI_SIGNING_KEY:?AGUI_SIGNING_KEY must be set in .env.prod — >=32 characters}
+      AgUi__LogModelInput: ${AGUI_LOG_MODEL_INPUT:-false}
       # External LLM provider only — no local Ollama service in this file. Point these at a real
       # Azure/OpenAI/Gemini/Anthropic/OpenAI-compatible endpoint; ChatClientFactory reads them identically
       # regardless of provider (docs/spec.md §3.1).

@@ -496,3 +496,4 @@ TestOCR
 *.zip
 blog_*
 slide_*
+docs/not_shared/*

@@ -46,6 +46,10 @@ services:
       # MCP_BASE_URL for a deployment where the mcpserver service has a different name/host.
       Mcp__BaseUrl: ${MCP_BASE_URL:-http://mcpserver:8080}
       Mcp__SigningKey: ${MCP_SIGNING_KEY:-dev-only-shared-secret-CHANGE-ME-32-bytes-min}
+      # Signs the 5-minute token the AG-UI pages use for /agui/*. Not shared with mcpserver. Without a key
+      # outside Development, /agui/* rejects every request (401).
+      AgUi__SigningKey: ${AGUI_SIGNING_KEY:-dev-only-agui-secret-CHANGE-ME-32-bytes-min}
+      AgUi__LogModelInput: ${AGUI_LOG_MODEL_INPUT:-false}
       AI__ENGINE_TYPE: ${AI__ENGINE_TYPE:-Ollama}
       AI__ENDPOINT: ${AI__ENDPOINT:-http://host.docker.internal:11434}
       AI__MODEL_NAME: ${AI__MODEL_NAME:-llama3.2}

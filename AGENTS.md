@@ -1,6 +1,7 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for AI coding agents (Claude Code, Codex, Copilot and others) working in this repository.
+`CLAUDE.md` only imports this file (`@AGENTS.md`), so edit here, never in `CLAUDE.md`.
 
 ## Project status
 
@@ -149,7 +150,7 @@ ported from a sister project, `github.com/pingkunga/gitea-aihook`'s `ChatClientF
 
 ## Commands
 
-Not yet runnable (no code scaffolded). Once the solution exists, per `docs/spec.md` §8/§6:
+The solution is scaffolded and runnable (see `docs/spec.md` §8/§6):
 
 ```bash
 # local dev inner loop
@@ -221,6 +222,24 @@ being conditionally omitted if the local MCP server failed to start (graceful de
 `AgentRunResponseUpdate` sequence for `FunctionCallContent` named `load_skill` / `read_skill_resource` /
 `run_skill_script`. This is both the mechanism behind the `Chat.razor` activity-log UI and the required
 method for asserting skill invocation in tests. See spec §7/§8.
+
+## AG-UI chat (Blazor AI components)
+
+Branch `feature/blazerAG-UI` adds a second chat on the experimental `Microsoft.AspNetCore.Components.AI`
+(prerelease) + AG-UI protocol (`AGUI.Client`, `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore`), next to the
+in-process `Chat.razor`. Pages are `Components/Pages/Agui*.razor` (menu *AGUI Chat*); server code is
+`src/FinanceApp.Web/Services/AgUi/`. Orientation: README "AG-UI chat" section, `docs/AGUI_FileMap/README.md`
+(which file does what), `docs/AGUI_FeatureMatrix.md` (what works, evidence level).
+
+- **Same user-isolation rule.** The agent is shared across users, so the user comes from the validated
+  5-minute JWT on each `/agui/*` request (`AgentRequestContext`), never from a model or browser argument.
+  Database access in these pages goes through `UserDbContextFactory` (short-lived, user-bound context).
+- **Saving a chat**: `/agui-chat-advance-persistence` stores updates in `ChatConversations` / `ConversationUpdates`
+  (Postgres, `Json` is `text` not `jsonb`). `ChatPage` cannot restore a saved chat, so that page owns its
+  `AgentContext` and restores it before the first draw. Read `docs/IssueNote_ChatPageCannotRestore.md` before
+  touching it. `/agui-chat-advance` stays on `ChatPage` with no DB.
+- **Evidence level**: tests use a scripted fake model and EF InMemory. Real-model behaviour (Qwen3.5-9B) and
+  on-screen behaviour are checked by the user, so don't claim them verified.
 
 ## Open items to resolve during implementation
 
