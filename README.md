@@ -598,6 +598,7 @@ Type these into the chat UI — the same request works in Thai or English; both 
 | Receipt OCR | ช่วยอ่านใบเสร็จนี้ให้หน่อย แล้วบันทึกเป็นรายการให้ด้วย | Please read this receipt and record it as a transaction |
 | Savings goals | ถ้าฉันเก็บเดือนละ 5,000 บาท จะถึงเป้าหมาย 100,000 บาทเมื่อไหร่ | If I save 5,000 THB a month, when will I reach my 100,000 THB goal? |
 | Savings goals | แนะนำวิธีจัดสรรเงินเดือนแบบ 50/30/20 ให้หน่อย | Explain the 50/30/20 budgeting rule for allocating my income |
+| Savings goals | ถ้าออมเดือนละ 5,000 บาท ถึง 1,000,000 บาท เทียบดอกเบี้ย 0% กับ 5% กับ 10% ต่างกันกี่เดือน | Compare 5,000 THB a month to reach 5,000,000  THB at 0% 5% 15%. |
 | Monthly summary | สรุปการเงินเดือนนี้ให้หน่อย พร้อมคำแนะนำ | Summarize this month's finances with advice |
 | Goals progress | เป้าหมายการออมของฉันตอนนี้ไปถึงไหนแล้ว | How is my savings goal progress looking right now? |
 | Emergency fund | ฉันควรมีเงินสำรองฉุกเฉินเท่าไหร่ และควรเก็บไว้ที่ไหน | How much emergency fund should I have, and where should I keep it? |
